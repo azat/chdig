@@ -9,6 +9,7 @@ use chdig::interpreter::options::ClickHouseOptions;
 use chdig::interpreter::perfetto::PerfettoTraceBuilder;
 use chdig::interpreter::queries_filter::Filter;
 use chdig::interpreter::{ClickHouse, ClickHouseQuirks, TextLogArguments};
+use chdig::pastila::{PastilaConfig, upload_encrypted};
 use chrono::{DateTime, Local, TimeDelta};
 use perfetto_protos::trace::Trace;
 use perfetto_protos::trace_packet::trace_packet::Data;
@@ -1587,6 +1588,53 @@ async fn test_database_from_url() {
     assert_eq!(block.get::<String, _>(0, "query_id").unwrap(), "it-urldb-0");
 }
 
+async fn test_pastila_upload() {
+    let Some(server) = common::server() else {
+        return;
+    };
+    server.query("CREATE DATABASE IF NOT EXISTS paste");
+    server.query(
+        "CREATE TABLE IF NOT EXISTS paste.data (fingerprint_hex String, hash_hex String, content String, is_encrypted UInt8) ENGINE = MergeTree ORDER BY ()",
+    );
+
+    let content = "chdig pastila upload test\n".repeat(1000);
+    // With and without compression of the native protocol (LZ4 + CityHash checksum of the
+    // INSERT block, verified by the server)
+    for compression in ["none", "lz4"] {
+        let config = PastilaConfig {
+            clickhouse_host: format!(
+                "tcp://default@127.0.0.1:{}/?compression={}",
+                server.tcp_port, compression
+            ),
+            url: "https://pastila.example/".to_string(),
+            compress: false,
+        };
+        let url = upload_encrypted(&content, &config, ".txt", |_| {})
+            .await
+            .unwrap();
+
+        // {url}/?{fingerprint}/{hash}.txt#{key}GCM
+        let (location, key) = url.split_once('#').unwrap();
+        let key = key.strip_suffix("GCM").unwrap();
+        let (fingerprint, hash) = location
+            .strip_prefix("https://pastila.example/?")
+            .and_then(|l| l.strip_suffix(".txt"))
+            .and_then(|l| l.split_once('/'))
+            .unwrap();
+
+        // The same hash check as the pastila has (in CONSTRAINT), plus decryption
+        let decrypted = server.query(&format!(
+            "WITH base64Decode('{key}') AS key
+            SELECT decrypt('aes-128-gcm', base64Decode(content), key, substring(key, 1, 12))
+            FROM paste.data
+            WHERE fingerprint_hex = '{fingerprint}' AND hash_hex = '{hash}'
+                AND lower(hex(sipHash128(content))) = hash_hex AND is_encrypted
+            FORMAT TSVRaw"
+        ));
+        assert_eq!(decrypted, content.trim_end(), "compression={compression}");
+    }
+}
+
 common::integration_tests!(
     test_connect_and_version,
     test_summary,
@@ -1630,4 +1678,5 @@ common::integration_tests!(
     test_history_with_cluster,
     test_custom_database,
     test_database_from_url,
+    test_pastila_upload,
 );

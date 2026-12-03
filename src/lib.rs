@@ -1,7 +1,7 @@
 // pub for integration tests (tests/)
 pub mod common;
 pub mod interpreter;
-mod pastila;
+pub mod pastila;
 mod sql_lexer;
 pub mod tui;
 mod utils;
