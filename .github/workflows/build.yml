@@ -84,10 +84,8 @@ jobs:
         # nfpm
         curl -sS -Lo /tmp/nfpm.deb "https://github.com/goreleaser/nfpm/releases/download/v2.43.4/nfpm_2.43.4_amd64.deb"
         sudo dpkg -i /tmp/nfpm.deb
-        # for building cityhash for clickhouse-rs
+        # musl-gcc for C dependencies (lz4, zstd, ring)
         sudo apt-get install -y musl-tools
-        # gcc cannot do cross compile, and there is no musl-g++ in musl-tools
-        sudo ln -srf /usr/bin/clang /usr/bin/musl-g++
         # musl for static binaries
         rustup target add x86_64-unknown-linux-musl
 
@@ -301,12 +299,8 @@ jobs:
         # nfpm
         curl -sS -Lo /tmp/nfpm.deb "https://github.com/goreleaser/nfpm/releases/download/v2.43.4/nfpm_2.43.4_arm64.deb"
         sudo dpkg -i /tmp/nfpm.deb
-        # for building cityhash for clickhouse-rs
+        # musl-gcc for C dependencies (lz4, zstd, ring)
         sudo apt-get install -y musl-tools
-        # gcc cannot do cross compile, and there is no musl-g++ in musl-tools
-        sudo ln -srf /usr/bin/clang /usr/bin/musl-g++
-        # "Compiler family detection failed due to error: ToolNotFound: failed to find tool "aarch64-linux-musl-g++": No such file or directory"
-        sudo ln -srf /usr/bin/clang /usr/bin/aarch64-linux-musl-g++
         # musl for static binaries
         rustup target add aarch64-unknown-linux-musl
 

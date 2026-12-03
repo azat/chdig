@@ -153,8 +153,11 @@ fn encrypt_content(content: &[u8], key: &[u8; 16]) -> Result<String> {
 }
 
 async fn get_pastila_client(pastila_clickhouse_host: &str) -> Result<clickhouse_rs::ClientHandle> {
-    let url = {
-        let http_url = Url::parse(pastila_clickhouse_host)?;
+    let http_url = Url::parse(pastila_clickhouse_host)?;
+    // Native protocol URL is used as-is (i.e. for self-hosted pastila on a non default port)
+    let url = if http_url.scheme() == "tcp" {
+        pastila_clickhouse_host.to_string()
+    } else {
         let host = http_url
             .host_str()
             .ok_or_else(|| anyhow!("No host in pastila_clickhouse_host"))?;
