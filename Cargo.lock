@@ -364,6 +364,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cityhash-rs"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93a719913643003b84bd13022b4b7e703c09342cd03b679c4641c7d2e50dc34d"
+
+[[package]]
 name = "clap"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,13 +421,13 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 [[package]]
 name = "clickhouse-rs"
 version = "1.1.0-alpha.1"
-source = "git+https://github.com/azat-rust/clickhouse-rs?branch=next#e5cd8b4ad379f844f76b295bdd6e7883fa0e7676"
+source = "git+https://github.com/azat-rust/clickhouse-rs?branch=next#041d663f6329b0e61d86dcd41674b3714fe7eef0"
 dependencies = [
  "byteorder",
  "cfg-if",
  "chrono",
  "chrono-tz",
- "clickhouse-rs-cityhash-sys",
+ "cityhash-rs",
  "combine",
  "crossbeam-queue",
  "either",
@@ -442,14 +448,6 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "zstd",
-]
-
-[[package]]
-name = "clickhouse-rs-cityhash-sys"
-version = "0.1.2"
-source = "git+https://github.com/azat-rust/clickhouse-rs?branch=next#e5cd8b4ad379f844f76b295bdd6e7883fa0e7676"
-dependencies = [
- "cc",
 ]
 
 [[package]]
