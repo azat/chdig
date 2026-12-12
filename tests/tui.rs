@@ -415,6 +415,50 @@ async fn test_pane_click_focus() {
     tui.quit();
 }
 
+async fn test_follow_related_tables() {
+    let Some(server) = common::server() else {
+        return;
+    };
+    let serial = serial_lock();
+    server.query(
+        "CREATE TABLE default.it_nav_target (x UInt64) ENGINE=Memory;
+         CREATE TABLE default.it_nav_buffer AS default.it_nav_target
+             ENGINE=Buffer(default, it_nav_target, 1,1,1,1,1,1,1)",
+    );
+    let tui = Tui::start(server, serial);
+    tui.wait_for_text("Queries (");
+    tui.send(Event::Key(Key::F2));
+    tui.send(Event::Char('T'));
+    tui.send(Event::Key(Key::Enter));
+    tui.wait_for_text("it_nav_buffer");
+    tui.send(Event::Char('/'));
+    for c in "it_nav_buffer".chars() {
+        tui.send(Event::Char(c));
+    }
+    tui.send(Event::Key(Key::Enter));
+    tui.send(Event::Key(Key::Down));
+    for (from, relation) in [
+        ("it_nav_buffer", "Buffer target"),
+        ("it_nav_target", "<- Buffer"),
+    ] {
+        tui.send(Event::Key(Key::Enter));
+        tui.wait_for_text("Show related tables");
+        for c in "related".chars() {
+            tui.send(Event::Char(c));
+        }
+        tui.send(Event::Key(Key::Enter));
+        let title = format!("Related tables for default.{from}");
+        tui.wait_for(&title, |screen| {
+            screen.contains(&title) && screen.contains(relation)
+        });
+        if from == "it_nav_buffer" {
+            // Following the target back must use the open dialog's catalog.
+            server.query("RENAME TABLE default.it_nav_buffer TO default.it_nav_buffer_renamed");
+        }
+    }
+    tui.quit();
+}
+
 // Applying a settings change while a log view is the current view must not
 // wipe the already fetched entries (the provider's has_view guard keeps the
 // existing view; only new views pick the option up).
@@ -557,5 +601,6 @@ common::integration_tests!(
     test_queries_view,
     test_query_logs_view,
     test_panes,
-    test_table_logs_pane
+    test_table_logs_pane,
+    test_follow_related_tables
 );

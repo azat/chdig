@@ -84,6 +84,120 @@ async fn test_connect_and_version() {
     assert_eq!(restricted.version(), server_version);
 }
 
+async fn test_related_tables() {
+    let Some(server) = common::server() else {
+        return;
+    };
+    let db = "it_table_nav";
+    server.query(&format!(
+        "CREATE DATABASE {db}; USE {db};
+         CREATE TABLE src (id UInt64, v String) ENGINE=Memory;
+         CREATE TABLE dest AS src ENGINE=Memory;
+         CREATE MATERIALIZED VIEW mv TO dest AS SELECT * FROM src;
+         CREATE TABLE buf AS src ENGINE=Buffer(currentDatabase(), concat('s', 'rc'), 1,1,1,1,1,1,1);
+         CREATE TABLE dist AS src ENGINE=Distributed('{}', {db}, src, rand());
+         CREATE TABLE m AS src ENGINE=Merge(REGEXP('^{db}$'), '^src$');
+         CREATE TABLE m_other AS src ENGINE=Merge('{db}', '^other$');
+         CREATE DICTIONARY dict (id UInt64, v String) PRIMARY KEY id
+             SOURCE(CLICKHOUSE(DB '{db}' TABLE 'src')) LAYOUT(HASHED()) LIFETIME(60);
+         CREATE TABLE dict_reader (id UInt64, v String) ENGINE=Dictionary({db}.dict);",
+        common::CLUSTER
+    ));
+    let has_alias =
+        server.query("SELECT count() FROM system.table_engines WHERE name='Alias'") == "1";
+    if has_alias {
+        server.query(&format!("CREATE TABLE {db}.alias ENGINE=Alias(src)"));
+    }
+
+    // Both configured replicas point at the same host. Rows must be
+    // navigable by host/UUID and not duplicated by the cluster read.
+    let mut options = server.chdig_options();
+    options.cluster = Some(common::CLUSTER.into());
+    let chdig = ClickHouse::new(options).await.unwrap();
+    let host = server.query("SELECT hostName()");
+    let related = |rows: Vec<chdig::interpreter::clickhouse::RelatedTable>| {
+        rows.into_iter()
+            .map(|r| {
+                assert_eq!(r.host, host);
+                assert_eq!(r.database, db);
+                assert!(!r.uuid.is_empty());
+                (r.relation, r.table)
+            })
+            .collect::<Vec<_>>()
+    };
+    let catalog = chdig.load_table_catalog(None).await.unwrap();
+    assert!(
+        catalog
+            .related_tables(db, "src", Some("missing-host"))
+            .is_err()
+    );
+    let result = catalog.related_tables(db, "src", Some(&host)).unwrap();
+    assert!(!result.unresolved_target);
+    let rows = result.tables;
+    let mut expected = vec![
+        ("<- Buffer", "buf"),
+        ("<- Distributed", "dist"),
+        ("<- Merge", "m"),
+        ("dependent MaterializedView", "mv"),
+    ];
+    if has_alias {
+        expected.insert(0, ("<- Alias", "alias"));
+    }
+    assert_eq!(
+        related(rows),
+        expected
+            .into_iter()
+            .map(|(r, t)| (r.to_string(), t.to_string()))
+            .collect::<Vec<_>>()
+    );
+    for (from, label, to) in [
+        ("m", "Merge target", "src"),
+        ("buf", "Buffer target", "src"),
+        ("dist", "Distributed target", "src"),
+        ("dict_reader", "Dictionary target", "dict"),
+        ("dict", "<- Dictionary", "dict_reader"),
+    ] {
+        let result = catalog.related_tables(db, from, Some(&host)).unwrap();
+        assert!(!result.unresolved_target, "{from}");
+        assert_eq!(
+            related(result.tables),
+            [(label.to_string(), to.to_string())]
+        );
+    }
+    server.query(&format!(
+        "CREATE MATERIALIZED VIEW {db}.implicit ENGINE=Memory AS SELECT * FROM {db}.src"
+    ));
+    assert!(catalog.related_tables(db, "implicit", Some(&host)).is_err());
+    let catalog = chdig.load_table_catalog(Some(&host)).await.unwrap();
+    let has_column = |name: &str| {
+        server.query(&format!(
+            "SELECT count() FROM system.columns WHERE database = 'system' AND table = 'tables' AND name = '{name}'"
+        )) == "1"
+    };
+    if has_column("target_table") {
+        let rows = catalog.related_tables(db, "dest", None).unwrap().tables;
+        assert_eq!(related(rows), [("mv writing here".into(), "mv".into())]);
+    }
+    let rows = related(catalog.related_tables(db, "implicit", None).unwrap().tables);
+    assert!(rows.contains(&("view source".into(), "src".into())));
+    if has_column("owner_table") {
+        let inner = rows.iter().find(|(r, _)| r == "inner").unwrap().1.clone();
+        assert!(rows.contains(&("mv target".into(), inner.clone())));
+        assert!(
+            chdig
+                .show_create_table(db, &inner)
+                .await
+                .unwrap()
+                .contains(&inner)
+        );
+        let rows = catalog
+            .related_tables(db, &inner, Some(&host))
+            .unwrap()
+            .tables;
+        assert!(related(rows).contains(&("owner".into(), "implicit".into())));
+    }
+}
+
 async fn test_summary() {
     let Some(server) = common::server() else {
         return;
@@ -1651,6 +1765,7 @@ async fn test_pastila_upload() {
 
 common::integration_tests!(
     test_connect_and_version,
+    test_related_tables,
     test_summary,
     test_last_query_log,
     test_last_query_log_normalized_query,

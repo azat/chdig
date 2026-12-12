@@ -54,7 +54,7 @@ clap_complete = { version = "*", default-features = false }
 # UI
 unicode-width = "0.2"
 clickhouse-rs = { git = "https://github.com/azat-rust/clickhouse-rs", branch = "next", default-features = false, features = ["tokio_io"] }
-tokio = { version = "*", default-features = false, features = ["macros", "time"] }
+tokio = { version = "*", default-features = false, features = ["macros", "sync", "time"] }
 console-subscriber = { version = "*", default-features = false, optional = true }
 # Flamegraphs
 flamelens = { git = "https://github.com/azat-rust/flamelens", branch = "chdig", default-features = false }

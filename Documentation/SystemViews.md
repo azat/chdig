@@ -57,6 +57,9 @@ there (in the table's auxiliary ZooKeeper if it uses one, ClickHouse 25.6+).
 
 ![tables](images/tables.png)
 
+Press **Enter** on a table and choose **Show related tables**.
+Press **Enter** on a result to open its actions.
+
 ## Backups
 
 `system.backups`:

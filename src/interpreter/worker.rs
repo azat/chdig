@@ -3,7 +3,7 @@ use crate::{
     interpreter::{
         ContextArc, Query,
         clickhouse::{
-            ClickHouse, Columns, QueriesFilter, TextLogArguments, TraceType,
+            ClickHouse, Columns, QueriesFilter, TableCatalog, TextLogArguments, TraceType,
             parse_metric_log_block, parse_query_metric_log_block,
         },
         flamegraph,
@@ -39,6 +39,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 // Events are traced with {:?} on every send/receive, so payloads that can be
 // megabytes large must not leak their content into the Debug output.
@@ -178,6 +179,10 @@ pub enum Event {
     ExplainPlanIndexes(String, String),
     // (database, table)
     ShowCreateTable(String, String),
+    LoadTableCatalog {
+        selected_host: Option<String>,
+        result: watch::Sender<Option<Result<TableCatalog>>>,
+    },
     // (view_name, query); the name is Arc<str> since dialog views get
     // per-filter generated names (not 'static)
     SQLQuery(Arc<str>, String),
@@ -249,6 +254,7 @@ impl Event {
             Event::ExplainPipelineShareGraph(..) => "ExplainPipelineShareGraph".to_string(),
             Event::ExplainPlanIndexes(..) => "ExplainPlanIndexes".to_string(),
             Event::ShowCreateTable(..) => "ShowCreateTable".to_string(),
+            Event::LoadTableCatalog { .. } => "LoadTableCatalog".to_string(),
             Event::SQLQuery(view_name, _query) => format!("SQLQuery({})", view_name),
             Event::ShowChart(title, ..) => format!("ShowChart({})", title),
             Event::BackgroundSchedulePoolLogs(..) => "BackgroundSchedulePoolLogs".to_string(),
@@ -449,6 +455,21 @@ impl Worker {
     // @force - ignore pause
     pub fn send(&mut self, force: bool, event: Event) {
         self.send_impl(None, force, event, None);
+    }
+
+    pub fn load_table_catalog(
+        &self,
+        selected_host: Option<String>,
+    ) -> watch::Receiver<Option<Result<TableCatalog>>> {
+        let (result, catalog) = watch::channel(None);
+        let event = Event::LoadTableCatalog {
+            selected_host,
+            result,
+        };
+        // A newly opened view needs its own snapshot. Use a fresh sender's
+        // reserved slot so a queued load for a closed view can't displace it.
+        let _ = self.sender.clone().try_send((None, true, event, None));
+        catalog
     }
 
     // Like send(), but ties the event to the view that requested it, so that
@@ -1647,6 +1668,18 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                             app.add_layer(Dialog::info(error_msg));
                         }))
                         .map_err(|_| anyhow!("Cannot send message to UI"))?;
+                }
+            }
+        }
+        Event::LoadTableCatalog {
+            selected_host,
+            result,
+        } => {
+            tokio::select! {
+                biased;
+                _ = result.closed() => {}
+                catalog = clickhouse.load_table_catalog(selected_host.as_ref()) => {
+                    let _ = result.send(Some(catalog));
                 }
             }
         }

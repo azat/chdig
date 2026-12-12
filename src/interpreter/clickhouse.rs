@@ -26,6 +26,9 @@ use std::sync::{RwLock, RwLockReadGuard};
 
 pub type Columns = Block<Complex>;
 
+mod tables_catalog;
+pub use tables_catalog::{RelatedTable, RelatedTables, TableCatalog};
+
 // clickhouse-rs reads an Enum column as its bare integer (FromSql drops the name mapping) and a
 // UUID as uuid::Uuid, so block.get::<String> fails on both; resolve the enum name from the Vec
 // carried by the column type and format the UUID. String and LowCardinality(String) fall through
@@ -157,9 +160,17 @@ impl QueriesFilter {
 fn quote_sql_strings(values: &[String]) -> String {
     values
         .iter()
-        .map(|v| format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'")))
+        .map(|v| quote_sql_string(v))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn quote_sql_string(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+fn quote_sql_identifier(value: &str) -> String {
+    format!("`{}`", value.replace('\\', "\\\\").replace('`', "\\`"))
 }
 
 #[derive(Debug, Clone)]
@@ -1630,8 +1641,13 @@ impl ClickHouse {
     }
 
     pub async fn show_create_table(&self, database: &str, table: &str) -> Result<String> {
+        // Quoted, since implicit MV tables have names like `.inner_id.<uuid>`.
         let result = self
-            .execute(&format!("SHOW CREATE TABLE {}.{}", database, table))
+            .execute(&format!(
+                "SHOW CREATE TABLE {}.{}",
+                quote_sql_identifier(database),
+                quote_sql_identifier(table)
+            ))
             .await?;
         let statement: String = collect_values(&result, "statement")
             .into_iter()
@@ -2956,7 +2972,7 @@ impl ClickHouse {
             && !host.is_empty()
             && self.opts().cluster.is_some()
         {
-            return format!("AND hostName() = '{}'", host.replace('\'', "''"));
+            return format!("AND hostName() = {}", quote_sql_string(host));
         }
         String::new()
     }
