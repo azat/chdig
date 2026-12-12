@@ -1091,7 +1091,7 @@ impl ClickHouse {
             .has(ClickHouseAvailableQuirks::AsynchronousMetricsKeyValues)
         {
             AsyncMetricsExprs {
-                cpu_count: "sumIf(length(key_values), metric = 'CPUFrequencyMHz')",
+                cpu_count: "sumIf(length(key_values), metric = 'OSUserTimeCPU')",
                 cpu_user: "sumIf(arraySum(mapValues(key_values)), metric = 'OSUserTimeCPU')",
                 cpu_system: "sumIf(arraySum(mapValues(key_values)), metric = 'OSSystemTimeCPU')",
                 net_send: "sumIf(arraySum(mapValues(mapFilter((k, v) -> k NOT LIKE '%vlan%', key_values))), metric = 'NetworkSendBytes')",
@@ -1102,7 +1102,7 @@ impl ClickHouse {
             }
         } else {
             AsyncMetricsExprs {
-                cpu_count: "countIf(metric LIKE 'CPUFrequencyMHz%')",
+                cpu_count: "countIf(metric LIKE 'OSUserTimeCPU%')",
                 cpu_user: "sumIf(value, metric LIKE 'OSUserTimeCPU%')",
                 cpu_system: "sumIf(value, metric LIKE 'OSSystemTimeCPU%')",
                 net_send: "sumIf(value, metric LIKE 'NetworkSendBytes%' AND metric NOT LIKE '%vlan%')",
@@ -1112,6 +1112,14 @@ impl ClickHouse {
                 block_write: "sumIf(value, metric LIKE 'BlockWriteBytes%' AND (metric LIKE '%_sd%' OR metric LIKE '%_nvme%' OR metric LIKE '%_vd%'))",
             }
         }
+    }
+
+    /// Prefer the host's cgroup quota when set. The summary displays whole
+    /// CPUs, so round a fractional quota up (especially limits below one CPU).
+    fn cpu_count_expr(per_cpu: &str) -> String {
+        format!(
+            "coalesce(toUInt64(ceil(maxIfOrNull(value, metric = 'CGroupMaxCPU' AND value > 0))), {per_cpu})"
+        )
     }
 
     /// Busy cores (user or system): OS* metrics are machine-wide (all cores and
@@ -1143,7 +1151,7 @@ impl ClickHouse {
                     CAST(min(uptime()) AS UInt64) AS uptime,
                     CAST(coalesce(sumIfOrNull(value, metric == 'CGroupMemoryTotal' AND value > 0), sumIf(value, metric == 'OSMemoryTotal')) AS UInt64) AS memory_total,
                     CAST(sumIf(value, metric == 'MemoryResident') AS UInt64) AS memory_resident,
-                    CAST(max2({cpu_count}, sumIf(value, metric = 'CGroupMaxCPU')) AS UInt64) AS cpu_count,
+                    {cpu_count} AS cpu_count,
                     CAST({cpu_user} AS UInt64) AS cpu_user,
                     CAST({cpu_system} AS UInt64) AS cpu_system,
                     CAST(sumIf(value, metric = 'OSThreadsTotal') AS UInt64) AS threads_total,
@@ -1166,7 +1174,7 @@ impl ClickHouse {
                 ) AS metrics USING (host)
                 ORDER BY host
                 "#,
-                cpu_count = exprs.cpu_count,
+                cpu_count = Self::cpu_count_expr(exprs.cpu_count),
                 cpu_user = Self::cpu_time_expr(exprs.cpu_user, "OSUserTime", "CGroupUserTime"),
                 cpu_system =
                     Self::cpu_time_expr(exprs.cpu_system, "OSSystemTime", "CGroupSystemTime"),
@@ -1354,7 +1362,7 @@ impl ClickHouse {
                         FROM
                         (
                             SELECT
-                                max2({cpu_count_expr}, sumIf(value, metric = 'CGroupMaxCPU')) AS cpu_count_,
+                                {cpu_count_expr} AS cpu_count_,
                                 {cpu_user_expr}   AS cpu_user_,
                                 {cpu_system_expr} AS cpu_system_
                             FROM {asynchronous_metrics}
@@ -1429,7 +1437,7 @@ impl ClickHouse {
                     one=self.get_live_table_name("one"),
 
                     memory_index_granularity_trait=memory_index_granularity_trait,
-                    cpu_count_expr=cpu_count_expr,
+                    cpu_count_expr=Self::cpu_count_expr(cpu_count_expr),
                     cpu_user_expr=cpu_user_expr,
                     cpu_system_expr=cpu_system_expr,
                     net_send_expr=net_send_expr,
