@@ -68,6 +68,20 @@ async fn test_connect_and_version() {
         chdig.version(),
         server_version
     );
+
+    // This user can run the probe following VERSION_DESCRIBE, but cannot read build_options.
+    let url = format!(
+        "tcp://it_version_reader@127.0.0.1:{}/system",
+        server.tcp_port
+    );
+    let restricted = ClickHouse::new(ClickHouseOptions {
+        url: Some(format!("{url}?connection_timeout=5s")),
+        url_safe: url,
+        ..server.chdig_options()
+    })
+    .await
+    .unwrap();
+    assert_eq!(restricted.version(), server_version);
 }
 
 async fn test_summary() {

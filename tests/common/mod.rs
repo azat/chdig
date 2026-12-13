@@ -97,6 +97,8 @@ logger:
 listen_host: ["127.0.0.1", "127.0.0.2"]
 tcp_port: {tcp_port}
 mlock_executable: false
+access_control_improvements:
+  select_from_system_db_requires_grant: true
 user_directories:
   users_xml:
     path: users.yaml
@@ -142,6 +144,12 @@ users:
     profile: default
     quota: default
     access_management: 1
+  it_version_reader:
+    password: ""
+    networks:
+      ip: "127.0.0.1"
+    grants:
+      query: "GRANT SELECT ON system.server_settings"
 quotas:
   default:
     interval:

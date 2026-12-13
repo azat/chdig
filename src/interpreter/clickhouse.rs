@@ -11,6 +11,7 @@ use chrono::{DateTime, Local};
 use chrono_tz::Tz;
 use clickhouse_rs::{
     Block, ClientHandle, Options, Pool,
+    errors::{Error as ClickHouseError, ServerError, codes},
     types::{ColumnType, Complex, Enum8, Enum16, FromSql, ProgressCallback, Query, SqlType},
 };
 use futures_util::StreamExt;
@@ -466,14 +467,25 @@ impl ClickHouse {
                 .await?
                 .get::<String, _>(0, 0)?;
 
-            // Get VERSION_DESCRIBE from system.build_options for full version info (only build_options
-            // include version prefix, i.e. -stable/-testing)
-            handle
+            // Prefer VERSION_DESCRIBE for its -stable/-testing suffix when readable.
+            match handle
                 .query("SELECT value FROM system.build_options WHERE name = 'VERSION_DESCRIBE'")
                 .fetch_all()
-                .await?
-                .get::<String, _>(0, 0)
-                .unwrap_or_else(|_| version.clone())
+                .await
+            {
+                Ok(block) if block.row_count() > 0 => block.get(0, 0).unwrap_or(version),
+                Ok(_) => version,
+                Err(ClickHouseError::Server(ServerError {
+                    code: codes::NOT_ENOUGH_PRIVILEGES | codes::DATABASE_ACCESS_DENIED,
+                    ..
+                })) => {
+                    // A server exception leaves this clickhouse-rs handle detached.
+                    drop(handle);
+                    handle = pool.get_handle().await?;
+                    version
+                }
+                Err(e) => return Err(e.into()),
+            }
         };
 
         let quirks = ClickHouseQuirks::new(version);
@@ -493,6 +505,7 @@ impl ClickHouse {
             .and_then(|block| block.get::<String, _>(0, 0).ok())
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        drop(handle);
         if shared_log_pipeline {
             log::info!(
                 "SharedMergeTree log pipeline detected, skipping clusterAllReplicas() for system.*_log"
