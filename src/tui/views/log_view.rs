@@ -48,7 +48,7 @@ fn hash_to_color(hash: u64) -> Color {
 }
 
 // Color for log priority level matching ClickHouse's setColorForLogPriority from terminalColors.cpp
-fn get_level_color(level: &str) -> Color {
+pub(crate) fn get_level_color(level: &str) -> Color {
     match level {
         // Fatal: \033[1;41m (bold + red background) - using bright red
         "Fatal" => Color::Rgb(255, 85, 85),

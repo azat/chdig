@@ -6,6 +6,8 @@ use flexi_logger::writers::LogWriter;
 use flexi_logger::{DeferredNow, FormatFunction};
 use log::Record;
 use ratatui::layout::{Position, Rect, Size};
+use ratatui::text::{Line, Span};
+use regex::Regex;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,11 +17,24 @@ use super::app::App;
 use super::component::{Canvas, Component, Nameable};
 use super::dialog::Dialog;
 use super::event::{Event, EventResult, Key, MouseEvent};
-use super::style::{Color, Modifier, Style, print_str};
+use super::prompt::show_bottom_prompt;
+use super::scroll::keep_row_visible;
+use super::style::{Color, Style, invert_style, print_line};
+use super::views::log_view::get_level_color;
 
 const MAX_LINES: usize = 10_000;
 
-static LOGS: Mutex<VecDeque<(log::Level, String)>> = Mutex::new(VecDeque::new());
+struct LogBuffer {
+    lines: VecDeque<(log::Level, String)>,
+    /// Lines evicted from the front so far: `dropped + index` is a stable
+    /// line id across evictions (used to keep the search match in place).
+    dropped: usize,
+}
+
+static LOGS: Mutex<LogBuffer> = Mutex::new(LogBuffer {
+    lines: VecDeque::new(),
+    dropped: 0,
+});
 
 const DEBUG_CONSOLE_VIEW_NAME: &str = "flexi_logger_debug_console";
 
@@ -72,10 +87,11 @@ impl LogWriter for DebugConsoleWriter {
             // Multi-line messages become one buffer entry per line, so
             // scrolling and the ring capacity operate on display lines.
             for line in text.lines() {
-                if logs.len() >= MAX_LINES {
-                    logs.pop_front();
+                if logs.lines.len() >= MAX_LINES {
+                    logs.lines.pop_front();
+                    logs.dropped += 1;
                 }
-                logs.push_back((record.level(), line.to_string()));
+                logs.lines.push_back((record.level(), line.to_string()));
             }
         }
         notify_ui();
@@ -99,23 +115,79 @@ pub fn log_writer() -> Box<dyn LogWriter> {
     })
 }
 
+/// Same colors as the server logs (LogView), which also makes the search
+/// highlight (invert_style(), based on the text color) look the same.
 fn level_style(level: log::Level) -> Style {
-    match level {
-        log::Level::Error => Style::default().fg(Color::Red),
-        log::Level::Warn => Style::default().fg(Color::Yellow),
-        log::Level::Info => Style::default(),
-        log::Level::Debug | log::Level::Trace => Style::default().add_modifier(Modifier::DIM),
+    let name = match level {
+        log::Level::Error => "Error",
+        log::Level::Warn => "Warning",
+        log::Level::Info => "Information",
+        log::Level::Debug => "Debug",
+        log::Level::Trace => "Trace",
+    };
+    match get_level_color(name) {
+        Color::Reset => Style::default(),
+        color => Style::default().fg(color),
     }
+}
+
+/// Byte index in `line` after skipping `columns` display columns.
+fn skip_columns(line: &str, columns: usize) -> usize {
+    let mut width = 0;
+    for (idx, ch) in line.char_indices() {
+        if width >= columns {
+            return idx;
+        }
+        width += ch.width().unwrap_or(0);
+    }
+    line.len()
+}
+
+fn columns(s: &str) -> usize {
+    s.chars().map(|ch| ch.width().unwrap_or(0)).sum()
+}
+
+/// `line` from byte `start` on, with the `regex` matches highlighted (matches
+/// are found on the whole line, so horizontal scrolling does not affect them).
+fn render_line(line: &str, start: usize, style: Style, regex: Option<&Regex>) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut pos = start;
+    if let Some(re) = regex {
+        for m in re.find_iter(line).filter(|m| !m.is_empty()) {
+            if m.end() <= pos {
+                continue;
+            }
+            let match_start = m.start().max(pos);
+            if match_start > pos {
+                spans.push(Span::styled(line[pos..match_start].to_string(), style));
+            }
+            spans.push(Span::styled(
+                line[match_start..m.end()].to_string(),
+                invert_style(style),
+            ));
+            pos = m.end();
+        }
+    }
+    if pos < line.len() {
+        spans.push(Span::styled(line[pos..].to_string(), style));
+    }
+    Line::from(spans)
 }
 
 /// Scrollable view over the shared log ring buffer, following the tail until
 /// the user scrolls away (scrolling back to the bottom re-enables following).
+/// Supports less-style search (`/`, `?`, `n`, `N`).
 #[derive(Default)]
 pub struct DebugConsole {
     offset_y: usize,
     offset_x: usize,
     stick_to_bottom: bool,
     last_area: Rect,
+    regex: Option<Regex>,
+    /// Stable id (see `LogBuffer::dropped`) of the matched line
+    matched: Option<usize>,
+    /// Set by a search, honored by the next draw
+    scroll_to_match: bool,
 }
 
 impl DebugConsole {
@@ -127,8 +199,124 @@ impl DebugConsole {
     }
 
     fn max_offset_y(&self) -> usize {
-        let lines = LOGS.lock().unwrap().len();
+        let lines = LOGS.lock().unwrap().lines.len();
         lines.saturating_sub(self.last_area.height as usize)
+    }
+
+    /// Stable id of the first line matching the search at or after (before)
+    /// the line with stable id `from`.
+    fn find_line(&self, logs: &LogBuffer, from: usize, forward: bool) -> Option<usize> {
+        let re = self.regex.as_ref()?;
+        let len = logs.lines.len();
+        if len == 0 {
+            return None;
+        }
+        let from = from.saturating_sub(logs.dropped);
+        let matches = |idx: usize| re.is_match(&logs.lines[idx].1);
+        let found = if forward {
+            (from..len).find(|&idx| matches(idx))
+        } else {
+            (0..=from.min(len - 1)).rev().find(|&idx| matches(idx))
+        };
+        found.map(|idx| idx + logs.dropped)
+    }
+
+    fn set_search(&mut self, regex: Regex, forward: bool) -> bool {
+        self.regex = Some(regex);
+        let logs = LOGS.lock().unwrap();
+        // Like less: forward from the top of the screen, backward from its
+        // bottom.
+        let top = logs.dropped + self.offset_y;
+        let from = if forward {
+            top
+        } else {
+            top + (self.last_area.height as usize).saturating_sub(1)
+        };
+        self.matched = self.find_line(&logs, from, forward);
+        self.scroll_to_match = self.matched.is_some();
+        self.matched.is_some()
+    }
+
+    /// Jumps to the next (previous) match, wrapping around.
+    fn step(&mut self, forward: bool) -> bool {
+        let logs = LOGS.lock().unwrap();
+        if self.regex.is_none() || logs.lines.is_empty() {
+            return false;
+        }
+        let first = logs.dropped;
+        let last = logs.dropped + logs.lines.len() - 1;
+        let current = self
+            .matched
+            .filter(|&id| id >= first)
+            .unwrap_or(first + self.offset_y);
+        let next = if forward {
+            self.find_line(&logs, current + 1, true)
+                .or_else(|| self.find_line(&logs, first, true))
+        } else {
+            current
+                .checked_sub(1)
+                .filter(|&id| id >= first)
+                .and_then(|from| self.find_line(&logs, from, false))
+                .or_else(|| self.find_line(&logs, last, false))
+        };
+        if next.is_none() {
+            return false;
+        }
+        self.matched = next;
+        self.scroll_to_match = true;
+        true
+    }
+
+    /// Scrolls (vertically and horizontally) to make the match visible.
+    fn scroll_to_matched(&mut self, logs: &LogBuffer, area: Rect) {
+        let Some(id) = self.matched else {
+            return;
+        };
+        let Some(idx) = id.checked_sub(logs.dropped) else {
+            // Evicted from the ring buffer
+            self.matched = None;
+            return;
+        };
+        let Some((_, line)) = logs.lines.get(idx) else {
+            return;
+        };
+        let height = area.height as usize;
+        let max_offset = logs.lines.len().saturating_sub(height);
+        self.offset_y = keep_row_visible(self.offset_y, idx, height).min(max_offset);
+        self.stick_to_bottom = self.offset_y >= max_offset;
+
+        if let Some(m) = self.regex.as_ref().and_then(|re| re.find(line)) {
+            let start = columns(&line[..m.start()]);
+            let end = start + columns(m.as_str());
+            let width = area.width as usize;
+            if start < self.offset_x || end > self.offset_x + width {
+                // Keep some context before the match
+                self.offset_x = start.saturating_sub(width / 4);
+            }
+        }
+    }
+
+    fn prompt(forward: bool) -> EventResult {
+        EventResult::with_cb(move |app: &mut App| {
+            let prefix = if forward { "/" } else { "?" };
+            show_bottom_prompt(app, prefix, move |app: &mut App, text: &str| {
+                let regex = match Regex::new(text) {
+                    Ok(regex) => regex,
+                    Err(err) => {
+                        app.pop_layer();
+                        app.add_layer(Dialog::info(format!("Invalid regex: {}", err)));
+                        return;
+                    }
+                };
+                let found = app.call_on_name(DEBUG_CONSOLE_VIEW_NAME, |view: &mut DebugConsole| {
+                    view.set_search(regex, forward)
+                });
+                app.pop_layer();
+                if found == Some(false) {
+                    app.add_layer(Dialog::info("Pattern not found"));
+                }
+            });
+        })
     }
 
     fn scroll_by(&mut self, delta: isize) {
@@ -146,33 +334,32 @@ impl Component for DebugConsole {
         self.last_area = area;
         let logs = LOGS.lock().unwrap();
         let height = area.height as usize;
-        let max_offset = logs.len().saturating_sub(height);
+        let max_offset = logs.lines.len().saturating_sub(height);
         if self.stick_to_bottom {
             self.offset_y = max_offset;
         } else {
             self.offset_y = self.offset_y.min(max_offset);
         }
+        if self.scroll_to_match {
+            self.scroll_to_match = false;
+            self.scroll_to_matched(&logs, area);
+        }
 
-        for (i, (level, line)) in logs.iter().skip(self.offset_y).take(height).enumerate() {
+        for (i, (level, line)) in logs
+            .lines
+            .iter()
+            .skip(self.offset_y)
+            .take(height)
+            .enumerate()
+        {
             // Horizontal scrolling: skip offset_x display columns
-            let mut skip = self.offset_x;
-            let visible: String = line
-                .chars()
-                .skip_while(|ch| {
-                    if skip == 0 {
-                        return false;
-                    }
-                    skip = skip.saturating_sub(ch.width().unwrap_or(0));
-                    true
-                })
-                .collect();
-            print_str(
+            let start = skip_columns(line, self.offset_x);
+            print_line(
                 canvas.buf,
                 area.x,
                 area.y + i as u16,
                 area,
-                &visible,
-                level_style(*level),
+                &render_line(line, start, level_style(*level), self.regex.as_ref()),
             );
         }
     }
@@ -184,23 +371,45 @@ impl Component for DebugConsole {
     fn on_event(&mut self, event: &Event) -> EventResult {
         let page = self.last_area.height.max(1) as isize;
         match event {
-            Event::Key(Key::Up) => self.scroll_by(-1),
-            Event::Key(Key::Down) => self.scroll_by(1),
-            Event::Key(Key::PageUp) => self.scroll_by(-page),
-            Event::Key(Key::PageDown) => self.scroll_by(page),
-            Event::Key(Key::Home) => {
+            Event::Char('/') => return Self::prompt(true),
+            Event::Char('?') => return Self::prompt(false),
+            Event::Char(ch @ ('n' | 'N')) => {
+                let forward = *ch == 'n';
+                if self.step(forward) {
+                    return EventResult::consumed();
+                } else if self.regex.is_some() {
+                    return EventResult::with_cb_once(|app: &mut App| {
+                        app.add_layer(Dialog::info("Pattern not found"));
+                    });
+                }
+                return EventResult::Ignored;
+            }
+            Event::Key(Key::Up) | Event::Char('k') => self.scroll_by(-1),
+            Event::Key(Key::Down) | Event::Char('j') => self.scroll_by(1),
+            Event::Key(Key::PageUp) | Event::Char('b') | Event::CtrlChar('b') => {
+                self.scroll_by(-page)
+            }
+            Event::Key(Key::PageDown) | Event::Char('f') | Event::CtrlChar('f') => {
+                self.scroll_by(page)
+            }
+            Event::CtrlChar('u') => self.scroll_by(-(page / 2).max(1)),
+            Event::CtrlChar('d') => self.scroll_by((page / 2).max(1)),
+            Event::Key(Key::Home) | Event::Char('g') => {
                 self.offset_y = 0;
                 self.offset_x = 0;
                 self.stick_to_bottom = false;
             }
-            Event::Key(Key::End) => {
+            Event::Key(Key::End) | Event::Char('G') => {
                 self.stick_to_bottom = true;
             }
-            Event::Key(Key::Left) => {
+            Event::Key(Key::Left) | Event::Char('h') => {
                 self.offset_x = self.offset_x.saturating_sub(8);
             }
-            Event::Key(Key::Right) => {
+            Event::Key(Key::Right) | Event::Char('l') => {
                 self.offset_x += 8;
+            }
+            Event::Char('0') => {
+                self.offset_x = 0;
             }
             Event::Mouse {
                 position,
@@ -235,4 +444,72 @@ pub fn toggle_debug_console(app: &mut App) {
         Dialog::around(DebugConsole::new().with_name(DEBUG_CONSOLE_VIEW_NAME))
             .title("Debug console"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer(lines: &[&str], dropped: usize) -> LogBuffer {
+        LogBuffer {
+            lines: lines
+                .iter()
+                .map(|line| (log::Level::Info, line.to_string()))
+                .collect(),
+            dropped,
+        }
+    }
+
+    fn console(regex: &str) -> DebugConsole {
+        DebugConsole {
+            regex: Some(Regex::new(regex).unwrap()),
+            ..DebugConsole::new()
+        }
+    }
+
+    #[test]
+    fn test_find_line() {
+        let logs = buffer(&["foo", "bar", "foo", "baz"], 0);
+        let view = console("foo");
+        assert_eq!(view.find_line(&logs, 0, true), Some(0));
+        assert_eq!(view.find_line(&logs, 1, true), Some(2));
+        assert_eq!(view.find_line(&logs, 3, true), None);
+        assert_eq!(view.find_line(&logs, 3, false), Some(2));
+        assert_eq!(view.find_line(&logs, 1, false), Some(0));
+    }
+
+    /// Line ids stay stable when the ring buffer evicts lines.
+    #[test]
+    fn test_find_line_after_eviction() {
+        let logs = buffer(&["bar", "foo"], 10);
+        let view = console("foo");
+        assert_eq!(view.find_line(&logs, 0, true), Some(11));
+        assert_eq!(view.find_line(&logs, 11, true), Some(11));
+        assert_eq!(view.find_line(&logs, 12, true), None);
+        assert_eq!(view.find_line(&logs, 100, false), Some(11));
+    }
+
+    #[test]
+    fn test_render_line() {
+        let re = Regex::new("b+").unwrap();
+        let text = |line: &Line<'_>| -> Vec<String> {
+            line.spans.iter().map(|s| s.content.to_string()).collect()
+        };
+        let line = render_line("abbcb", 0, Style::default(), Some(&re));
+        assert_eq!(text(&line), ["a", "bb", "c", "b"]);
+        assert_eq!(line.spans[1].style, invert_style(Style::default()));
+        // Horizontally scrolled into the middle of a match
+        let line = render_line("abbcb", 2, Style::default(), Some(&re));
+        assert_eq!(text(&line), ["b", "c", "b"]);
+        assert_eq!(line.spans[0].style, invert_style(Style::default()));
+    }
+
+    #[test]
+    fn test_skip_columns() {
+        assert_eq!(skip_columns("abc", 0), 0);
+        assert_eq!(skip_columns("abc", 2), 2);
+        assert_eq!(skip_columns("abc", 10), 3);
+        // Wide chars take two columns
+        assert_eq!(skip_columns("日本", 2), "日".len());
+    }
 }
