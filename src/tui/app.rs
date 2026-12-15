@@ -139,11 +139,26 @@ pub enum LayerPosition {
 }
 
 struct Layer {
+    id: LayerId,
     view: Boxed,
     position: LayerPosition,
 }
 
+/// Identifies a single presentation, never a title or a position in the stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerId(u64);
+
+#[derive(Default)]
+pub(crate) struct Dialogs {
+    pub settings: Option<LayerId>,
+    pub help: Option<LayerId>,
+    pub fuzzy: Option<LayerId>,
+    pub console: Option<LayerId>,
+}
+
 pub struct App {
+    next_layer: u64,
+    pub(crate) dialogs: Dialogs,
     root: Option<Boxed>,
     layers: Vec<Layer>,
     global_callbacks: Vec<(Event, Callback)>,
@@ -168,6 +183,8 @@ impl App {
         let (waker, wake_source) = waker::pair();
         Self {
             root: None,
+            next_layer: 0,
+            dialogs: Dialogs::default(),
             layers: Vec::new(),
             global_callbacks: Vec::new(),
             cb_sink: UiSink {
@@ -228,13 +245,59 @@ impl App {
         self.root = Some(Boxed::new(view));
     }
 
-    fn push_layer(&mut self, view: Boxed, position: LayerPosition) {
+    fn push_layer(&mut self, view: Boxed, position: LayerPosition) -> LayerId {
         let mut view = view;
         // Focus the new layer's first focusable widget, otherwise containers
         // keep focus on their first (often non-focusable) child and key
         // presses leak to the global shortcuts.
         view.take_focus();
-        self.layers.push(Layer { view, position });
+        self.next_layer += 1;
+        let id = LayerId(self.next_layer);
+        self.layers.push(Layer { id, view, position });
+        id
+    }
+
+    pub fn open_layer(&mut self, view: impl Component) -> LayerId {
+        self.push_layer(Boxed::new(view), LayerPosition::Center)
+    }
+
+    pub fn open_fullscreen(&mut self, view: impl Component) -> LayerId {
+        self.push_layer(Boxed::new(view), LayerPosition::FullScreen)
+    }
+
+    pub fn close_layer(&mut self, id: LayerId) -> bool {
+        let Some(index) = self.layers.iter().position(|layer| layer.id == id) else {
+            return false;
+        };
+        self.layers.remove(index);
+        true
+    }
+
+    pub fn contains_layer(&self, id: LayerId) -> bool {
+        self.layers.iter().any(|layer| layer.id == id)
+    }
+
+    pub(crate) fn deliver(&mut self) {
+        fn receive(view: &mut dyn Component) -> Option<EventResult> {
+            let mut result = view.receive();
+            if result.is_none() {
+                view.for_each_child(&mut |v| {
+                    if result.is_none() {
+                        result = receive(v);
+                    }
+                });
+            }
+            result
+        }
+        let result = self
+            .layers
+            .iter_mut()
+            .rev()
+            .find_map(|l| receive(&mut l.view))
+            .or_else(|| self.root.as_mut().and_then(|root| receive(root)));
+        if let Some(EventResult::Consumed(Some(cb))) = result {
+            cb(self);
+        }
     }
 
     pub fn add_layer<V: Component + 'static>(&mut self, view: V) {

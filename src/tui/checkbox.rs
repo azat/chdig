@@ -7,7 +7,7 @@ use super::style::{Style, highlight, print_str};
 /// `[ ]`/`[x]` toggle (cursive's Checkbox). The label is composed by callers.
 #[derive(Default)]
 pub struct Checkbox {
-    checked: bool,
+    checked: super::State<bool>,
     last_area: Rect,
 }
 
@@ -16,21 +16,25 @@ impl Checkbox {
         Self::default()
     }
 
-    pub fn checked(mut self, checked: bool) -> Self {
+    pub fn bind(mut self, checked: super::State<bool>) -> Self {
         self.checked = checked;
+        self
+    }
+    pub fn checked(self, checked: bool) -> Self {
+        self.checked.set(checked);
         self
     }
 
     pub fn set_checked(&mut self, checked: bool) {
-        self.checked = checked;
+        self.checked.set(checked);
     }
 
     pub fn is_checked(&self) -> bool {
-        self.checked
+        self.checked.get()
     }
 
     fn toggle(&mut self) {
-        self.checked = !self.checked;
+        self.checked.update(|v| *v = !*v);
     }
 }
 
@@ -42,7 +46,7 @@ impl Component for Checkbox {
         } else {
             Style::default()
         };
-        let symbol = if self.checked { "[x]" } else { "[ ]" };
+        let symbol = if self.is_checked() { "[x]" } else { "[ ]" };
         print_str(canvas.buf, area.x, area.y, area, symbol, style);
     }
 

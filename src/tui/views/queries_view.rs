@@ -1038,8 +1038,7 @@ impl QueriesView {
             let query = crate::tui::highlight_sql(&query);
             let _ = sink.send(Box::new(move |app: &mut App| {
                 app.add_layer(
-                    Dialog::around(TextSearchView::new("show_query", query))
-                        .title("Query (/ ? n N to search)"),
+                    Dialog::around(TextSearchView::new(query)).title("Query (/ ? n N to search)"),
                 );
             }));
         });

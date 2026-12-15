@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::actions::ActionDescription;
 use super::app::App;
-use super::component::{Nameable, OnEventView};
+use super::component::OnEventView;
 use super::edit::EditView;
 use super::event::{Event, Key};
 use super::linear::LinearLayout;
@@ -35,7 +35,7 @@ pub fn fuzzy_select_strings<F>(
 ) where
     F: Fn(&mut App, String) + Send + Sync + 'static,
 {
-    if app.has_view("fuzzy_search") {
+    if app.dialogs.fuzzy.is_some_and(|id| app.contains_layer(id)) {
         return;
     }
 
@@ -54,11 +54,28 @@ pub fn fuzzy_select_strings<F>(
         });
     }
 
-    let submit_on_select = on_select.clone();
-    let search = EditView::new()
-        .on_edit(move |app, query, _cursor| {
-            let query = query.to_string();
-            app.call_on_name("fuzzy_select", |view: &mut SelectView<String>| {
+    enum Message {
+        Filter(String),
+        Up,
+        Down,
+        Submit,
+    }
+    let mut select = OnEventView::new(select);
+    let handle = select.listen(move |view, msg| {
+        match msg {
+            Message::Up => view.select_up(1),
+            Message::Down => view.select_down(1),
+            Message::Submit => {
+                view.set_selection(0);
+                if let Some(selected) = view.selection().cloned() {
+                    let cb = on_select.clone();
+                    return super::EventResult::with_cb_once(move |app| {
+                        app.pop_layer();
+                        cb(app, selected);
+                    });
+                }
+            }
+            Message::Filter(query) => {
                 view.clear();
 
                 let matcher = SkimMatcherV2::default();
@@ -88,35 +105,29 @@ pub fn fuzzy_select_strings<F>(
                 for (_, label, value) in matches {
                     view.add_item(label, value);
                 }
-            });
+            }
+        }
+        super::EventResult::consumed()
+    });
+    let edit = handle.clone();
+    let submit = handle.clone();
+    let up = handle.clone();
+    let search = EditView::new()
+        .on_edit(move |app, text, _| {
+            edit.send(app, Message::Filter(text.to_owned()));
         })
         .on_submit(move |app, _content| {
-            // Enter in the edit field submits the best (top) match.
-            let selected = app.call_on_name("fuzzy_select", |view: &mut SelectView<String>| {
-                view.set_selection(0);
-                view.selection().cloned()
-            });
-            if let Some(Some(selected)) = selected {
-                app.pop_layer();
-                submit_on_select(app, selected);
-            }
-        })
-        .with_name("fuzzy_search");
+            submit.send(app, Message::Submit);
+        });
 
-    let layout = LinearLayout::vertical()
-        .child(search)
-        .child(select.with_name("fuzzy_select"));
+    let layout = LinearLayout::vertical().child(search).child(select);
 
     let dialog = OnEventView::new(Panel::new(layout).title(title.to_string()))
-        .on_pre_event(Event::CtrlChar('k'), |app| {
-            app.call_on_name("fuzzy_select", |view: &mut SelectView<String>| {
-                view.select_up(1);
-            });
+        .on_pre_event(Event::CtrlChar('k'), move |app| {
+            up.send(app, Message::Up);
         })
-        .on_pre_event(Event::CtrlChar('j'), |app| {
-            app.call_on_name("fuzzy_select", |view: &mut SelectView<String>| {
-                view.select_down(1);
-            });
+        .on_pre_event(Event::CtrlChar('j'), move |app| {
+            handle.send(app, Message::Down);
         })
         // Swallow Backspace on empty input (would otherwise trigger the
         // global Back action).
@@ -128,6 +139,5 @@ pub fn fuzzy_select_strings<F>(
             app.pop_layer();
         });
 
-    app.add_layer(dialog);
-    app.focus_name("fuzzy_search");
+    app.dialogs.fuzzy = Some(app.open_layer(dialog));
 }

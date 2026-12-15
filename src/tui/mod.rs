@@ -32,7 +32,7 @@ pub mod text;
 pub mod text_search;
 pub mod views;
 
-pub use app::{App, TerminalGuard, UiCallback, UiSink};
+pub use app::{App, LayerId, TerminalGuard, UiCallback, UiSink};
 pub use component::{
     Boxed, Canvas, Component, DummyView, Nameable, NamedView, OnEventView, call_on_any,
     call_on_name,
@@ -55,3 +55,5 @@ pub use style::StyledString;
 pub use tabs::Tabs;
 pub use text::TextView;
 pub use text_search::TextSearchView;
+pub mod state;
+pub use state::{Inbox, State, ViewHandle};

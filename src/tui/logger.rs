@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 use super::app::App;
-use super::component::{Canvas, Component, Nameable};
+use super::component::{Canvas, Component};
 use super::dialog::Dialog;
 use super::event::{Event, EventResult, Key, MouseEvent};
 use super::prompt::show_bottom_prompt;
@@ -35,8 +35,6 @@ static LOGS: Mutex<LogBuffer> = Mutex::new(LogBuffer {
     lines: VecDeque::new(),
     dropped: 0,
 });
-
-const DEBUG_CONSOLE_VIEW_NAME: &str = "flexi_logger_debug_console";
 
 /// New-entries signal for the UI loop: log records arrive without a UI
 /// wakeup, and polling for them with a redraw heartbeat costs a full frame
@@ -60,8 +58,7 @@ pub fn take_pending_redraw() -> bool {
 }
 
 pub fn console_visible(app: &mut App) -> bool {
-    app.call_on_name::<DebugConsole, _, _>(DEBUG_CONSOLE_VIEW_NAME, |_| ())
-        .is_some()
+    app.dialogs.console.is_some_and(|id| app.contains_layer(id))
 }
 
 fn notify_ui() {
@@ -179,6 +176,7 @@ fn render_line(line: &str, start: usize, style: Style, regex: Option<&Regex>) ->
 /// Supports less-style search (`/`, `?`, `n`, `N`).
 #[derive(Default)]
 pub struct DebugConsole {
+    search: super::Inbox<(Regex, bool)>,
     offset_y: usize,
     offset_x: usize,
     stick_to_bottom: bool,
@@ -296,8 +294,10 @@ impl DebugConsole {
         }
     }
 
-    fn prompt(forward: bool) -> EventResult {
+    fn prompt(&self, forward: bool) -> EventResult {
+        let target = self.search.handle();
         EventResult::with_cb(move |app: &mut App| {
+            let target = target.clone();
             let prefix = if forward { "/" } else { "?" };
             show_bottom_prompt(app, prefix, move |app: &mut App, text: &str| {
                 let regex = match Regex::new(text) {
@@ -308,13 +308,8 @@ impl DebugConsole {
                         return;
                     }
                 };
-                let found = app.call_on_name(DEBUG_CONSOLE_VIEW_NAME, |view: &mut DebugConsole| {
-                    view.set_search(regex, forward)
-                });
                 app.pop_layer();
-                if found == Some(false) {
-                    app.add_layer(Dialog::info("Pattern not found"));
-                }
+                target.send(app, (regex, forward));
             });
         })
     }
@@ -330,6 +325,14 @@ impl DebugConsole {
 }
 
 impl Component for DebugConsole {
+    fn receive(&mut self) -> Option<EventResult> {
+        let (regex, forward) = self.search.take()?;
+        Some(if self.set_search(regex, forward) {
+            EventResult::consumed()
+        } else {
+            EventResult::with_cb(|app| app.add_layer(Dialog::info("Pattern not found")))
+        })
+    }
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, _focused: bool) {
         self.last_area = area;
         let logs = LOGS.lock().unwrap();
@@ -371,8 +374,8 @@ impl Component for DebugConsole {
     fn on_event(&mut self, event: &Event) -> EventResult {
         let page = self.last_area.height.max(1) as isize;
         match event {
-            Event::Char('/') => return Self::prompt(true),
-            Event::Char('?') => return Self::prompt(false),
+            Event::Char('/') => return self.prompt(true),
+            Event::Char('?') => return self.prompt(false),
             Event::Char(ch @ ('n' | 'N')) => {
                 let forward = *ch == 'n';
                 if self.step(forward) {
@@ -437,13 +440,16 @@ impl Component for DebugConsole {
 /// Show the debug console as a fullscreen layer, or remove it if it is
 /// already shown (bind to a single toggle key).
 pub fn toggle_debug_console(app: &mut App) {
-    if app.remove_layer_by_name(DEBUG_CONSOLE_VIEW_NAME) {
+    if app
+        .dialogs
+        .console
+        .take()
+        .is_some_and(|id| app.close_layer(id))
+    {
         return;
     }
-    app.add_fullscreen_layer(
-        Dialog::around(DebugConsole::new().with_name(DEBUG_CONSOLE_VIEW_NAME))
-            .title("Debug console"),
-    );
+    app.dialogs.console =
+        Some(app.open_fullscreen(Dialog::around(DebugConsole::new()).title("Debug console")));
 }
 
 #[cfg(test)]

@@ -27,6 +27,15 @@ impl<T: Any> AsAny for T {
 /// form a tree; the tree is searchable by name (`call_on_name`) so background
 /// workers can mutate views without holding references to them.
 pub trait Component: AsAny + Send + 'static {
+    /// Process a UI message already deposited in this component's inbox.
+    /// Returning the callback defers app mutations until the tree is released.
+    fn receive(&mut self) -> Option<EventResult> {
+        None
+    }
+
+    fn actions(&mut self, out: &mut Vec<super::actions::ViewAction>) {
+        self.for_each_child(&mut |child| child.actions(out));
+    }
     /// Install completed model snapshots before drawing. The app visits the
     /// children itself, including panes that are currently hidden.
     fn sync(&mut self) -> bool {
@@ -233,16 +242,20 @@ type InnerHandler<V> = Box<dyn Fn(&mut V, &Event) -> Option<EventResult> + Send 
 /// Wrapper attaching extra event handlers to a view (cursive's OnEventView).
 pub struct OnEventView<V> {
     inner: V,
+    receivers: Vec<Receiver<V>>,
     pre: Vec<(Event, PlainHandler)>,
     pre_inner: Vec<(Event, InnerHandler<V>)>,
     post: Vec<(Event, PlainHandler)>,
     post_inner: Vec<(Event, InnerHandler<V>)>,
 }
 
+type Receiver<V> = Box<dyn Fn(&mut V) -> Option<EventResult> + Send>;
+
 impl<V: Component> OnEventView<V> {
     pub fn new(inner: V) -> Self {
         Self {
             inner,
+            receivers: Vec::new(),
             pre: Vec::new(),
             pre_inner: Vec::new(),
             post: Vec::new(),
@@ -252,6 +265,20 @@ impl<V: Component> OnEventView<V> {
 
     pub fn get_inner_mut(&mut self) -> &mut V {
         &mut self.inner
+    }
+
+    /// Bind while V is known. The sender knows only M; wrapping the returned
+    /// view later doesn't change the address or require a different cast.
+    pub fn listen<M: Send + 'static>(
+        &mut self,
+        handler: impl Fn(&mut V, M) -> EventResult + Send + 'static,
+    ) -> super::ViewHandle<M> {
+        let inbox = super::Inbox::default();
+        let handle = inbox.handle();
+        self.receivers.push(Box::new(move |v| {
+            inbox.take().map(|message| handler(v, message))
+        }));
+        handle
     }
 
     /// Consumed before the inner view sees the event.
@@ -312,6 +339,12 @@ impl<V: Component> OnEventView<V> {
 }
 
 impl<V: Component + 'static> Component for OnEventView<V> {
+    fn receive(&mut self) -> Option<EventResult> {
+        self.receivers
+            .iter()
+            .find_map(|receiver| receiver(&mut self.inner))
+    }
+
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, focused: bool) {
         self.inner.draw(canvas, area, focused);
     }
