@@ -117,7 +117,7 @@ fn show_tasks_logs(app: &mut App, columns: Vec<&'static str>, row: QueryResultRo
         .unwrap_or_default();
     let table = map.get("table").map(|s| s.to_owned()).unwrap_or_default();
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.clone().lock().unwrap().options.view.clone();
 
     context.lock().unwrap().worker.send(
@@ -144,7 +144,7 @@ fn show_tasks_summary(app: &mut App, columns: Vec<&'static str>, row: QueryResul
     let database = map.get("database").map(|s| s.to_owned());
     let table = map.get("table").map(|s| s.to_owned());
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
 
     super::background_schedule_pool_log::show_background_schedule_pool_log(
         app,

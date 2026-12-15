@@ -136,7 +136,7 @@ fn show_replica_actions(
                 .find_map(|(c, r)| (*c == name).then(|| r.to_string()))
                 .unwrap_or_default()
         };
-        let context = app.user_data::<ContextArc>().unwrap().clone();
+        let context = app.context().unwrap();
         match selected.as_str() {
             "Show replica logs" => super::query_result_show_logs_for_row(
                 app,

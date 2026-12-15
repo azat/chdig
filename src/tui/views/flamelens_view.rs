@@ -4,7 +4,7 @@ use ratatui::layout::Rect;
 use std::sync::Arc;
 
 use crate::interpreter::{
-    BackgroundRunner, ContextArc, EventOwner, FlamegraphSource, WorkerEvent, options::ChDigViews,
+    BackgroundRunner, EventOwner, FlamegraphSource, WorkerEvent, options::ChDigViews,
 };
 use crate::tui::app::App;
 use crate::tui::component::{Canvas, Component};
@@ -72,7 +72,7 @@ fn close_pane(app: &mut App) {
     if app.close_pane() {
         return;
     }
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let provider = {
         let ctx = context.lock().unwrap();
         let current_view = ctx
@@ -116,7 +116,7 @@ impl Component for FlamelensView {
             let source = source.clone();
             let title = title.clone();
             return EventResult::with_cb_once(move |app: &mut App| {
-                let context = app.user_data::<ContextArc>().unwrap().clone();
+                let context = app.context().unwrap();
                 context
                     .lock()
                     .unwrap()

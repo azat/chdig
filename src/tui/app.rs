@@ -1,9 +1,9 @@
+use crate::interpreter::ContextArc;
 use anyhow::Result;
 use ratatui::Frame;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::widgets::{Clear, Widget};
-use std::any::Any;
 use std::io::Stdout;
 use std::sync::{
     Arc,
@@ -166,7 +166,7 @@ pub struct App {
     cb_sink: UiSink,
     cb_source: crossbeam_channel::Receiver<UiCallback>,
     wake_source: waker::WakeSource,
-    user_data: Option<Box<dyn Any>>,
+    context: Option<ContextArc>,
     screen_size: Size,
     needs_clear: bool,
     running: bool,
@@ -196,7 +196,7 @@ impl App {
             },
             cb_source,
             wake_source,
-            user_data: None,
+            context: None,
             screen_size: Size::default(),
             needs_clear: false,
             running: true,
@@ -221,12 +221,12 @@ impl App {
         self.needs_clear = true;
     }
 
-    pub fn set_user_data<T: Any>(&mut self, data: T) {
-        self.user_data = Some(Box::new(data));
+    pub(crate) fn set_context(&mut self, context: ContextArc) {
+        self.context = Some(context);
     }
 
-    pub fn user_data<T: Any>(&mut self) -> Option<&mut T> {
-        self.user_data.as_mut()?.downcast_mut()
+    pub fn context(&self) -> Option<ContextArc> {
+        self.context.clone()
     }
 
     pub fn screen_size(&self) -> Size {

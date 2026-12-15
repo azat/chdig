@@ -45,7 +45,7 @@ impl Component for PaneStub {
 
 /// `1` in cluster mode, like top(1): the per-host rows of the summary header
 fn toggle_summary_per_host(app: &mut App) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let enabled = {
         let mut ctx = context.lock().unwrap();
         ctx.options.view.summary_per_host = !ctx.options.view.summary_per_host;
@@ -63,7 +63,7 @@ fn adjust_summary_hosts(app: &mut App, delta: i32) {
 }
 
 fn toggle_debug_metrics(app: &mut App) {
-    let ctx = app.user_data::<ContextArc>().unwrap().clone();
+    let ctx = app.context().unwrap();
     let metrics = ctx.lock().unwrap().debug_metrics.clone();
     let shown = metrics.toggle_shown();
     // Paint immediately on both transitions so the user sees the toggle take effect
@@ -236,7 +236,7 @@ impl Navigation for App {
     }
 
     fn show_previous_view(&mut self) {
-        let context = self.user_data::<ContextArc>().unwrap().clone();
+        let context = self.context().unwrap();
         let provider = {
             let mut ctx = context.lock().unwrap();
             let Some(previous_view) = ctx.view_history.pop() else {
@@ -253,7 +253,7 @@ impl Navigation for App {
     fn toggle_pause_updates(&mut self, reason: Option<&str>) {
         let is_paused;
         {
-            let context = self.user_data::<ContextArc>().unwrap().clone();
+            let context = self.context().unwrap();
             let mut context = context.lock().unwrap();
             context.worker.toggle_pause();
             is_paused = context.worker.is_paused();
@@ -283,14 +283,14 @@ impl Navigation for App {
     }
 
     fn refresh_all(&mut self) {
-        let context = self.user_data::<ContextArc>().unwrap().clone();
+        let context = self.context().unwrap();
         let context = context.lock().unwrap();
         log::trace!("Toggle full refresh");
         context.trigger_full_refresh();
     }
 
     fn seek_time_frame(&mut self, is_sub: bool) {
-        let context = self.user_data::<ContextArc>().unwrap().clone();
+        let context = self.context().unwrap();
         let mut context = context.lock().unwrap();
         context.shift_time_interval(is_sub, 10);
         context.trigger_view_refresh();
@@ -322,7 +322,7 @@ impl Navigation for App {
                 }
             };
             log::debug!("Set time frame to ({}, {})", new_begin, new_end);
-            let context = app.user_data::<ContextArc>().unwrap().clone();
+            let context = app.context().unwrap();
             let mut context = context.lock().unwrap();
             context.options.view.start = new_begin.into();
             context.options.view.end = new_end.into();
@@ -349,7 +349,7 @@ impl Navigation for App {
     }
 
     fn chdig(&mut self, context: ContextArc) {
-        self.set_user_data(context.clone());
+        self.set_context(context.clone());
         self.initialize_global_shortcuts(context.clone());
         self.initialize_views_menu(context.clone());
 
@@ -414,7 +414,7 @@ impl Navigation for App {
         }
 
         context.lock().unwrap().set_current_view(focus.view_type);
-        let focus_name = match &focus.instance {
+        let slot = match &focus.instance {
             Some(name) => name.clone(),
             None => {
                 let ctx = context.lock().unwrap();
@@ -425,7 +425,7 @@ impl Navigation for App {
                     .to_string()
             }
         };
-        self.workspace().focus_slot(&focus_name);
+        self.workspace().focus_slot(&slot);
     }
 
     /// Ignore rustfmt max_width, otherwise callback actions looks ugly
@@ -448,7 +448,7 @@ impl Navigation for App {
         }
 
         self.add_global_callback('F', |app| {
-            let context = app.user_data::<ContextArc>().unwrap().clone();
+            let context = app.context().unwrap();
             let provider = {
                 let mut ctx = context.lock().unwrap();
                 ctx.set_current_view(ChDigViews::CpuFlamegraph);
@@ -512,7 +512,7 @@ impl Navigation for App {
 
         {
             let actions = self.workspace().focused_actions();
-            let context = self.user_data::<ContextArc>().unwrap().clone();
+            let context = self.context().unwrap();
             let context = context.lock().unwrap();
 
             text.append_styled("\nGlobal shortcuts:\n\n", bold);
@@ -560,7 +560,7 @@ impl Navigation for App {
         if self.workspace().close_menu() {
             return;
         }
-        let context = self.user_data::<ContextArc>().unwrap().clone();
+        let context = self.context().unwrap();
         let mut select = SelectView::new().autojump();
         for action in &context.lock().unwrap().views_menu_actions {
             select.add_item_str(action.description.text.to_string());
@@ -604,7 +604,7 @@ impl Navigation for App {
 
     fn show_fuzzy_actions(&mut self) {
         let actions = self.workspace().focused_actions();
-        let context = self.user_data::<ContextArc>().unwrap().clone();
+        let context = self.context().unwrap();
         let all_actions = {
             let context = context.lock().unwrap();
             context
@@ -664,7 +664,7 @@ impl Navigation for App {
         live: bool,
         target: Option<Arc<str>>,
     ) {
-        let context = self.user_data::<ContextArc>().unwrap().clone();
+        let context = self.context().unwrap();
         // Retained (source + title) for the viewer's 'S' share shortcut, which
         // re-fetches and uploads the flamegraph. None for diff graphs.
         let share = source.clone().map(|s| (s, title));
@@ -768,7 +768,7 @@ impl Navigation for App {
     }
 
     fn show_server_perfetto(&mut self) {
-        let context = self.user_data::<ContextArc>().unwrap().clone();
+        let context = self.context().unwrap();
         let (start_str, end_str) = {
             let ctx = context.lock().unwrap();
             (
@@ -804,7 +804,7 @@ impl Navigation for App {
 
             let start_dt: DateTime<Local> = start.into();
             let end_dt: DateTime<Local> = end.into();
-            let context = app.user_data::<ContextArc>().unwrap().clone();
+            let context = app.context().unwrap();
             let mut ctx = context.lock().unwrap();
             ctx.worker
                 .send(true, WorkerEvent::ServerPerfettoExport(start_dt, end_dt));
@@ -839,7 +839,7 @@ impl Navigation for App {
     }
 
     fn show_connection_dialog(&mut self) {
-        let context_arc = self.user_data::<ContextArc>().unwrap().clone();
+        let context_arc = self.context().unwrap();
         let context = context_arc.lock().unwrap();
 
         let cluster = context.options.clickhouse.cluster.clone();
@@ -862,7 +862,7 @@ impl Navigation for App {
             ui_sink
                 .send(Box::new(move |app: &mut App| match hosts {
                     Ok(hosts) if !hosts.is_empty() => {
-                        let context_arc = app.user_data::<ContextArc>().unwrap().clone();
+                        let context_arc = app.context().unwrap();
                         let mut items: Vec<(String, String)> = Vec::with_capacity(hosts.len() + 1);
                         items.push(("<All hosts (reset filter)>".to_string(), String::new()));
                         for host in hosts {
@@ -951,7 +951,7 @@ impl Navigation for App {
 
     fn present_logs<V: Component + 'static>(&mut self, view_name: &str, title: &str, view: V) {
         let in_dialog = {
-            let context = self.user_data::<ContextArc>().unwrap().clone();
+            let context = self.context().unwrap();
             let ctx = context.lock().unwrap();
             ctx.options.view.logs_in_dialog
         };

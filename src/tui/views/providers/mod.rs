@@ -452,7 +452,7 @@ pub fn query_result_show_logs_for_row(
         map.insert(format!("{}_raw", c), escaped_literal);
     });
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.clone().lock().unwrap().options.view.clone();
     let logger_names = logger_names_patterns
         .iter()
@@ -635,12 +635,7 @@ pub fn show_metric_chart(
 ) {
     // The callers are the *_log views themselves, whose view names match
     // their table names, so `table` also picks up the per-view interval.
-    let (start, end) = app
-        .user_data::<ContextArc>()
-        .unwrap()
-        .lock()
-        .unwrap()
-        .view_interval(table);
+    let (start, end) = app.context().unwrap().lock().unwrap().view_interval(table);
     show_metric_chart_range(app, table, value_expr, filter, title, start, end);
 }
 
@@ -654,7 +649,7 @@ pub fn show_metric_chart_range(
     start: RelativeDateTime,
     end: RelativeDateTime,
 ) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     // Dialog borders + y-axis label; the logs have one row per second, so a
     // short range (e.g. one query's lifetime) gets a column per second
     // instead of empty columns between the samples.

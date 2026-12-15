@@ -134,7 +134,7 @@ fn show_task_logs(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow
         return;
     }
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.clone().lock().unwrap().options.view.clone();
 
     app.add_layer(Dialog::around(

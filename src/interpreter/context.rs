@@ -331,7 +331,7 @@ impl Context {
         let name = provider.name();
         self.view_registry.register(provider);
         self.add_view(name, move |app| {
-            let context = app.user_data::<ContextArc>().unwrap().clone();
+            let context = app.context().unwrap();
             let provider = context.lock().unwrap().view_registry.get(name);
             {
                 let mut ctx = context.lock().unwrap();
@@ -360,7 +360,7 @@ impl Context {
             };
             let text = format!("{} ({})", name, provider.name());
             self.add_view(text, move |app| {
-                let context = app.user_data::<ContextArc>().unwrap().clone();
+                let context = app.context().unwrap();
                 let provider = {
                     let mut ctx = context.lock().unwrap();
                     ctx.set_current_view(view_type);

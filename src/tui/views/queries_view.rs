@@ -1901,7 +1901,7 @@ impl QueriesView {
             let Some(label) = query_column_id(col) else {
                 return;
             };
-            let context = app.user_data::<ContextArc>().unwrap().clone();
+            let context = app.context().unwrap();
             context
                 .lock()
                 .unwrap()
@@ -1912,7 +1912,7 @@ impl QueriesView {
         // the other queries views and shown by the settings dialog
         let reorder_view_name = view_name.clone();
         table.set_on_reorder_columns(move |app, order| {
-            let context = app.user_data::<ContextArc>().unwrap().clone();
+            let context = app.context().unwrap();
             let mut ctx = context.lock().unwrap();
             let query_columns = ctx.queries_columns_mut(&reorder_view_name);
             *query_columns = reordered_query_columns(query_columns, &order);
@@ -1972,7 +1972,7 @@ impl QueriesView {
             let Some(id) = query_column_id(col) else {
                 return;
             };
-            let context = app.user_data::<ContextArc>().unwrap().clone();
+            let context = app.context().unwrap();
             let order_by = OrderBy {
                 column: &id,
                 descending: order == Ordering::Greater,

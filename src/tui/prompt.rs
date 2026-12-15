@@ -6,7 +6,6 @@ use super::linear::LinearLayout;
 use super::resize::Resizable;
 use super::style::{Color, Modifier, Style, StyledString};
 use super::text::TextView;
-use crate::interpreter::ContextArc;
 use std::sync::{Arc, Mutex};
 
 /// Completion callback of show_bottom_prompt_with_suggestions(): candidates
@@ -132,7 +131,7 @@ fn show_bottom_prompt_impl<F>(
     F: Fn(&mut App, &str) + Send + Sync + 'static,
 {
     let search_history = app
-        .user_data::<ContextArc>()
+        .context()
         .map(|context| context.lock().unwrap().search_history.clone());
 
     if let Some(history) = &search_history {

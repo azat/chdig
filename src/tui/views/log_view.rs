@@ -10,7 +10,7 @@ use std::sync::Arc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::common::RelativeDateTime;
-use crate::interpreter::{ContextArc, TextLogArguments, WorkerEvent};
+use crate::interpreter::{TextLogArguments, WorkerEvent};
 use crate::model::{Model, ModelContext, ModelHandle, ModelMessage, ModelSender};
 use crate::tui::app::App;
 use crate::tui::component::{Canvas, Component, OnEventView};
@@ -1800,7 +1800,7 @@ fn show_save_prompt(app: &mut App, target: LogHandle) {
 }
 
 fn show_share_prompt(app: &mut App, target: LogHandle) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
 
     let dialog = Dialog::text(format!(
         "Share logs to {} with end-to-end encryption?",
@@ -1818,7 +1818,7 @@ fn show_share_prompt(app: &mut App, target: LogHandle) {
 }
 
 fn share_logs(app: &mut App, content: LogContent) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     if content.visible_log_count() == 0 {
         app.add_layer(Dialog::info("No logs to share"));
         return;
@@ -1878,7 +1878,7 @@ fn show_adjacent(
     event_time: chrono::DateTime<chrono::Local>,
     filter_type: FilterType,
 ) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let start = event_time - Duration::try_minutes(1).unwrap();
     let end = event_time + Duration::try_minutes(1).unwrap();
     // Build TextLogArguments based on filter type

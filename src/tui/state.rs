@@ -87,3 +87,75 @@ impl<M> ViewHandle<M> {
         slot.lock().unwrap().take().is_none()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::{
+        Component, Dialog, DummyView, EditView, Event, EventResult, FocusId, LinearLayout,
+        OnEventView, Resizable,
+    };
+
+    #[test]
+    fn closing_a_covered_layer_invalidates_only_its_handle() {
+        let mut app = App::new();
+        let mut receiver = OnEventView::new(DummyView);
+        let target = receiver
+            .listen(|_, ()| EventResult::with_cb(|app| app.add_layer(Dialog::info("reply"))));
+        let id = app.open_layer(Dialog::around(
+            LinearLayout::vertical().child(receiver.full_width()),
+        ));
+        assert!(target.send(&mut app, ()));
+        assert_eq!(app.screen_len(), 2);
+        assert!(app.close_layer(id));
+        assert!(!target.send(&mut app, ()));
+        assert!(!app.close_layer(id));
+        assert_eq!(app.screen_len(), 1);
+    }
+
+    #[test]
+    fn captured_action_follows_its_owner_until_replacement() {
+        fn pane(count: State<u32>) -> impl Component {
+            let mut view = OnEventView::new(DummyView);
+            view.action("increment", 'i', move |_| {
+                count.update(|n| *n += 1);
+                Ok(Some(EventResult::consumed()))
+            });
+            LinearLayout::vertical().child(view.full_screen())
+        }
+        let mut app = App::new();
+        let first = State::default();
+        let second = State::default();
+        app.workspace().present("first", pane(first.clone()));
+        let action = app.workspace().focused_actions().pop().unwrap();
+        let mux = &mut app.workspace().mux;
+        mux.add_right_of(DummyView, mux.focus()).unwrap();
+        app.workspace().present("second", pane(second.clone()));
+        action.invoke(&mut app);
+        assert_eq!((first.get(), second.get()), (1, 0));
+        assert_eq!(app.workspace().focused_slot(), Some("second"));
+        assert!(app.workspace().focus_slot("first"));
+        app.workspace().present("first", pane(second.clone()));
+        action.invoke(&mut app);
+        assert_eq!((first.get(), second.get()), (1, 0));
+    }
+
+    #[test]
+    fn edits_see_external_changes_before_the_next_frame() {
+        let state = State::new(String::new());
+        let focus = FocusId::new();
+        let mut app = App::new();
+        app.add_layer(Dialog::around(
+            LinearLayout::vertical().child(EditView::new()).child(
+                EditView::new()
+                    .bind(state.clone())
+                    .focusable(focus)
+                    .full_width(),
+            ),
+        ));
+        assert!(app.focus_target(focus));
+        state.set("λ".into());
+        app.on_event(Event::Char('x'));
+        assert_eq!(state.get(), "λx");
+    }
+}

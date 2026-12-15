@@ -135,7 +135,7 @@ fn show_logs_by_query_ids(app: &mut App, columns: Vec<&'static str>, row: QueryR
     let map = row_map(&columns, &row);
     let query_ids = entry_query_ids(&map);
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let (view_options, dbtable) = {
         let ctx = context.lock().unwrap();
         (
@@ -188,7 +188,7 @@ fn show_logs_by_query_ids(app: &mut App, columns: Vec<&'static str>, row: QueryR
 fn show_logs_by_query(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {
     let map = row_map(&columns, &row);
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let (view_options, dbtable) = {
         let ctx = context.lock().unwrap();
         (
@@ -237,7 +237,7 @@ fn show_logs_by_query(app: &mut App, columns: Vec<&'static str>, row: QueryResul
 fn show_log_entries_by_query_ids(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {
     let map = row_map(&columns, &row);
     let query_ids = entry_query_ids(&map);
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     show_asynchronous_insert_log(
         app,
         context,
@@ -253,7 +253,7 @@ fn show_log_entries_by_query_ids(app: &mut App, columns: Vec<&'static str>, row:
 fn show_log_entries_by_query(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {
     let map = row_map(&columns, &row);
     let query = map["query"].to_string();
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     show_asynchronous_insert_log(
         app,
         context,

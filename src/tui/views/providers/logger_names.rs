@@ -69,7 +69,7 @@ impl ViewProvider for LoggerNamesViewProvider {
                 });
 
                 let logger_name = map.get("logger_name").unwrap().clone();
-                let context = app.user_data::<ContextArc>().unwrap().clone();
+                let context = app.context().unwrap();
                 let view_options = context.lock().unwrap().options.view.clone();
 
                 app.present_logs(

@@ -1010,7 +1010,7 @@ pub fn show_settings_dialog(app: &mut App) {
         return;
     }
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let (opts, server_version, selected_host, current_view, views) = {
         let ctx = context.lock().unwrap();
         (

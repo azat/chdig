@@ -219,7 +219,7 @@ fn show_table_actions(
         }
         "Show related tables" => {
             let show_host = app
-                .user_data::<ContextArc>()
+                .context()
                 .unwrap()
                 .lock()
                 .unwrap()
@@ -380,7 +380,7 @@ fn show_create_table(app: &mut App, columns: Vec<&'static str>, row: QueryResult
         .unwrap_or_default();
     let table = map.get("table").map(|s| s.to_owned()).unwrap_or_default();
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     context
         .lock()
         .unwrap()
@@ -408,7 +408,7 @@ fn show_table_background_tasks(app: &mut App, columns: Vec<&'static str>, row: Q
     let database = map.get("database").map(|s| s.to_owned());
     let table = map.get("table").map(|s| s.to_owned());
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
 
     super::background_schedule_pool::show_background_schedule_pool(
         app,
@@ -434,7 +434,7 @@ fn show_table_background_tasks_logs(
     let database = map.get("database").map(|s| s.to_owned());
     let table = map.get("table").map(|s| s.to_owned());
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
 
     super::background_schedule_pool_log::show_background_schedule_pool_log(
         app,
@@ -460,7 +460,7 @@ fn show_table_parts(app: &mut App, columns: Vec<&'static str>, row: QueryResultR
         .unwrap_or_default();
     let table = map.get("table").map(|s| s.to_owned()).unwrap_or_default();
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     context
         .lock()
         .unwrap()
@@ -482,7 +482,7 @@ fn show_table_asynchronous_inserts(app: &mut App, columns: Vec<&'static str>, ro
         .unwrap_or_default();
     let table = map.get("table").map(|s| s.to_owned()).unwrap_or_default();
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     context
         .lock()
         .unwrap()
@@ -501,7 +501,7 @@ fn show_table_merges(app: &mut App, columns: Vec<&'static str>, row: QueryResult
     let database = map.get("database").map(|s| s.to_owned());
     let table = map.get("table").map(|s| s.to_owned());
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
 
     super::merges::show_merges(app, context, database, table, super::Presentation::Dialog);
 }
@@ -517,7 +517,7 @@ fn show_table_mutations(app: &mut App, columns: Vec<&'static str>, row: QueryRes
     let database = map.get("database").map(|s| s.to_owned());
     let table = map.get("table").map(|s| s.to_owned());
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
 
     super::mutations::show_mutations(app, context, database, table, super::Presentation::Dialog);
 }
@@ -534,7 +534,7 @@ fn show_table_part_log(app: &mut App, columns: Vec<&'static str>, row: QueryResu
     let table = map.get("table").map(|s| s.to_owned());
     let table_uuid = map.get("_uuid").map(|s| s.to_owned());
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
 
     super::part_log::show_part_log(
         app,

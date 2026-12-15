@@ -37,7 +37,7 @@ impl ViewProvider for BackupsViewProvider {
                     map.insert(c.to_string(), r);
                 });
 
-                let context = app.user_data::<ContextArc>().unwrap().clone();
+                let context = app.context().unwrap();
                 app.add_layer(Dialog::around(
                     LinearLayout::vertical()
                         .child(TextView::new("Logs:").center())

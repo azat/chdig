@@ -115,7 +115,7 @@ fn show_flush_logs(app: &mut App, columns: Vec<&'static str>, row: QueryResultRo
         .collect::<Vec<_>>();
     query_ids.dedup();
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.lock().unwrap().options.view.clone();
     // The query context is created before the entry lands in the queue, so its
     // first log lines precede event_time.

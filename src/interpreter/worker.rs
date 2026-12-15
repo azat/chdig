@@ -22,8 +22,8 @@ use clickhouse_rs::types::Progress;
 
 use crate::tui::views::text_log_view::TextLogView;
 use crate::tui::{
-    App, Dialog, DummyView, Event as UiEvent, LinearLayout, Navigation, Resizable,
-    Scrollable, TextView, UiSink,
+    App, Dialog, DummyView, Event as UiEvent, LinearLayout, Navigation, Resizable, Scrollable,
+    TextView, UiSink,
 };
 use futures::channel::mpsc;
 use futures::future::{AbortHandle, Abortable, Aborted, LocalBoxFuture};
@@ -747,20 +747,14 @@ async fn run_event(
     if let Ok(Err(err)) = result {
         cb_sink
             .send(Box::new(move |app: &mut App| {
-                let is_paused = app
-                    .user_data::<ContextArc>()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .worker
-                    .is_paused();
+                let is_paused = app.context().unwrap().lock().unwrap().worker.is_paused();
                 if !is_paused {
                     app.toggle_pause_updates(Some("due previous errors"));
                 }
 
                 const CLICKHOUSE_ERROR_CODE_ALL_CONNECTION_TRIES_FAILED: u32 = 279;
                 let has_cluster = app
-                    .user_data::<ContextArc>()
+                    .context()
                     .unwrap()
                     .lock()
                     .unwrap()
@@ -1793,7 +1787,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
 
             cb_sink
                 .send(Box::new(move |app: &mut App| {
-                    let context = app.user_data::<ContextArc>().unwrap().clone();
+                    let context = app.context().unwrap();
                     app.add_layer(Dialog::around(
                         LinearLayout::vertical()
                             .child(TextView::new(title).center())
@@ -1820,7 +1814,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
         Event::TableParts(database, table) => {
             cb_sink
                 .send(Box::new(move |app: &mut App| {
-                    let context = app.user_data::<ContextArc>().unwrap().clone();
+                    let context = app.context().unwrap();
                     crate::tui::views::providers::table_parts::show_table_parts(
                         app,
                         context,
@@ -1834,7 +1828,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
         Event::AsynchronousInserts(database, table) => {
             cb_sink
                 .send(Box::new(move |app: &mut App| {
-                    let context = app.user_data::<ContextArc>().unwrap().clone();
+                    let context = app.context().unwrap();
                     crate::tui::views::providers::asynchronous_inserts::show_asynchronous_inserts(
                         app,
                         context,

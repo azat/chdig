@@ -172,7 +172,7 @@ fn open_last_queries_for_hash(app: &mut App, columns: Vec<&'static str>, row: Qu
         return;
     }
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let provider = {
         let mut ctx = context.lock().unwrap();
         *ctx.queries_filter("last_query_log").lock().unwrap() = hash;
@@ -184,7 +184,7 @@ fn open_last_queries_for_hash(app: &mut App, columns: Vec<&'static str>, row: Qu
 }
 
 fn cycle_metric(app: &mut App, target: &crate::tui::ViewHandle<()>) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let next = {
         let mut ctx = context.lock().unwrap();
         let idx = METRICS
@@ -219,7 +219,7 @@ fn show_metric_picker(app: &mut App, target: crate::tui::ViewHandle<()>) {
         let Some(metric) = query_patterns_metrics::find(&key) else {
             return;
         };
-        let context = app.user_data::<ContextArc>().unwrap().clone();
+        let context = app.context().unwrap();
         context.lock().unwrap().query_patterns_metric = metric;
         target.send(app, ());
     });

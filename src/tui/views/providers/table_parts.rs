@@ -97,7 +97,7 @@ fn show_part_logs(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow
         map.insert(c.to_string(), r);
     });
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.lock().unwrap().options.view.clone();
     app.add_layer(Dialog::around(
         LinearLayout::vertical()

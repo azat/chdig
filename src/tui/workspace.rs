@@ -153,10 +153,10 @@ impl Component for Workspace {
         self.mux.draw(canvas, area, focused && self.menu.is_none());
     }
     fn on_event(&mut self, event: &Event) -> EventResult {
-        if let Some(menu) = &mut self.menu {
-            if !matches!(event, Event::Mouse {position, ..} if position.x >= self.menu_width) {
-                return menu.on_event(event);
-            }
+        if let Some(menu) = &mut self.menu
+            && !matches!(event, Event::Mouse {position, ..} if position.x >= self.menu_width)
+        {
+            return menu.on_event(event);
         }
         if matches!(event, Event::Mouse { .. })
             && let Some(summary) = &mut self.summary

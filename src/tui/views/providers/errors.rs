@@ -27,7 +27,7 @@ pub(super) fn errors_logs_callback(app: &mut App, columns: Vec<&'static str>, ro
         .unwrap_or_else(Local::now);
     let error_name = map.get("name").map(|s| s.to_string()).unwrap_or_default();
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.lock().unwrap().options.view.clone();
     let view_start = DateTime::<Local>::from(view_options.start);
     let view_end = DateTime::<Local>::from(view_options.end.clone());
