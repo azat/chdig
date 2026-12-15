@@ -5,7 +5,11 @@ use ratatui::layout::{Position, Rect, Size};
 use ratatui::widgets::{Clear, Widget};
 use std::any::Any;
 use std::io::Stdout;
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use super::component::{Boxed, Canvas, Component};
 use super::event::{Callback, Event, EventResult};
@@ -97,11 +101,30 @@ mod waker {
 /// Worker-side handle: queues a callback and wakes the UI loop.
 #[derive(Clone)]
 pub struct UiSink {
+    models_changed: Arc<AtomicBool>,
     tx: crossbeam_channel::Sender<UiCallback>,
     waker: waker::Waker,
 }
 
 impl UiSink {
+    /// All successful publications share one wakeup, not one callback per
+    /// result. Only errors need to run an action against the application.
+    pub fn model<M: crate::model::Model>(&self, model: M) -> crate::model::ModelHandle<M> {
+        let sink = self.clone();
+        crate::model::ModelHandle::new(model, move |result| match result {
+            Ok(()) => {
+                if !sink.models_changed.swap(true, Ordering::AcqRel) {
+                    sink.waker.wake();
+                }
+            }
+            Err(error) => {
+                let _ = sink.send(Box::new(move |app| {
+                    app.add_layer(super::Dialog::info(error.to_string()))
+                }));
+            }
+        })
+    }
+
     pub fn send(&self, cb: UiCallback) -> Result<(), crossbeam_channel::SendError<UiCallback>> {
         self.tx.send(cb)?;
         self.waker.wake();
@@ -147,7 +170,11 @@ impl App {
             root: None,
             layers: Vec::new(),
             global_callbacks: Vec::new(),
-            cb_sink: UiSink { tx, waker },
+            cb_sink: UiSink {
+                tx,
+                waker,
+                models_changed: Arc::default(),
+            },
             cb_source,
             wake_source,
             user_data: None,
@@ -393,10 +420,34 @@ impl App {
     /// Drain pending worker callbacks (public for headless test harnesses).
     /// Returns true when any callback ran.
     pub fn process_callbacks(&mut self) -> bool {
+        self.process_until(None)
+    }
+
+    fn process_until(&mut self, deadline: Option<Instant>) -> bool {
         let mut any = false;
         while let Ok(cb) = self.cb_source.try_recv() {
+            let start = Instant::now();
             cb(self);
+            if start.elapsed() > Duration::from_millis(16) {
+                log::debug!("Slow UI callback: {:?}", start.elapsed());
+            }
             any = true;
+            if deadline.is_some_and(|end| Instant::now() >= end || !self.running) {
+                break;
+            }
+        }
+        if self.cb_sink.models_changed.swap(false, Ordering::AcqRel) {
+            fn sync_tree(view: &mut dyn Component) -> bool {
+                let mut changed = view.sync();
+                view.for_each_child(&mut |child| changed |= sync_tree(child));
+                changed
+            }
+            if let Some(root) = &mut self.root {
+                any |= sync_tree(root.0.as_mut());
+            }
+            for layer in &mut self.layers {
+                any |= sync_tree(layer.view.0.as_mut());
+            }
         }
         any
     }
@@ -439,7 +490,7 @@ impl App {
             super::logger::set_ui_waker(Box::new(move || waker.wake()));
         }
         while self.running {
-            if self.process_callbacks() {
+            if self.process_until(Some(Instant::now() + Duration::from_millis(8))) {
                 dirty = true;
             }
             if super::logger::take_pending_redraw() && super::logger::console_visible(self) {
@@ -457,16 +508,27 @@ impl App {
                 || idle_ticks >= BACKSTOP_TICKS
                 || (idle_ticks >= CONSOLE_TICKS && super::logger::console_visible(self))
             {
+                let start = Instant::now();
                 terminal.draw(|frame| self.draw(frame))?;
+                if start.elapsed() > Duration::from_millis(16) {
+                    log::debug!("Slow UI frame: {:?}", start.elapsed());
+                }
                 dirty = false;
                 idle_ticks = 0;
             }
 
+            // A previous poll may already have drained the pipe for work
+            // left in the queue when this turn hit its callback budget.
+            let timeout = if self.cb_source.is_empty() {
+                TICK_MS
+            } else {
+                0
+            };
             #[cfg(unix)]
-            let (tty_ready, timed_out) = self.wait_for_wakeup(&tty, winch.as_ref(), TICK_MS);
+            let (tty_ready, timed_out) = self.wait_for_wakeup(&tty, winch.as_ref(), timeout);
             #[cfg(not(unix))]
-            let (tty_ready, timed_out) = self.wait_for_wakeup(&tty, TICK_MS);
-            if timed_out {
+            let (tty_ready, timed_out) = self.wait_for_wakeup(&tty, timeout);
+            if timed_out && timeout > 0 {
                 idle_ticks += 1;
             }
             if tty_ready {

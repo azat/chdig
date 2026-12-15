@@ -27,6 +27,12 @@ impl<T: Any> AsAny for T {
 /// form a tree; the tree is searchable by name (`call_on_name`) so background
 /// workers can mutate views without holding references to them.
 pub trait Component: AsAny + Send + 'static {
+    /// Install completed model snapshots before drawing. The app visits the
+    /// children itself, including panes that are currently hidden.
+    fn sync(&mut self) -> bool {
+        false
+    }
+
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, focused: bool);
 
     /// Preferred size within `max` (used for dialog/layout sizing).
