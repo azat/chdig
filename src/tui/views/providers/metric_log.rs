@@ -1,7 +1,7 @@
 use crate::{
     interpreter::{ContextArc, options::ChDigViews},
     tui::{
-        App, Nameable, Navigation, Resizable, ViewProvider,
+        App, Navigation, Resizable, ViewProvider,
         views::sql_query_view::{Row as QueryResultRow, SQLQueryView},
     },
 };
@@ -113,7 +113,7 @@ fn show_chart(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {
 fn show_metric_log(app: &mut App, context: ContextArc) {
     let view_name = "metric_log";
 
-    if app.focus_name(view_name) {
+    if app.workspace().focus_slot(view_name) {
         return;
     }
 
@@ -135,5 +135,5 @@ fn show_metric_log(app: &mut App, context: ContextArc) {
     view.get_inner_mut().set_on_submit(show_chart);
     view.get_inner_mut().set_title("Metric log");
 
-    app.present_view(view_name, view.with_name(view_name).full_screen());
+    app.present_view(view_name, view.full_screen());
 }

@@ -2,8 +2,7 @@ use crate::{
     common::RelativeDateTime,
     interpreter::{ContextArc, options::ChDigViews},
     tui::{
-        App, Dialog, DummyView, LinearLayout, Nameable, NamedView, Navigation, Resizable, TextView,
-        ViewProvider,
+        App, Dialog, DummyView, LinearLayout, Navigation, Resizable, TextView, ViewProvider,
         views::sql_query_view::{Row as QueryResultRow, SQLQueryView},
         views::text_log_view::TextLogView,
     },
@@ -55,26 +54,22 @@ pub(super) fn errors_logs_callback(app: &mut App, columns: Vec<&'static str>, ro
         LinearLayout::vertical()
             .child(TextView::new(format!("Logs for error: {}", error_name)).center())
             .child(DummyView.fixed_height(1))
-            .child(NamedView::new(
+            .child(TextLogView::new(
                 "error_logs",
-                TextLogView::new(
-                    "error_logs",
-                    context,
-                    crate::interpreter::TextLogArguments {
-                        query_ids_subquery: None,
-                        query_ids: None,
-                        logger_names: None,
-                        hostname: None,
-                        message_filter: Some(error_name),
-                        max_level: Some("Warning".to_string()),
-                        limit: None,
-                        start: start_time,
-                        end: end_time,
-                    },
-                ),
+                context,
+                crate::interpreter::TextLogArguments {
+                    query_ids_subquery: None,
+                    query_ids: None,
+                    logger_names: None,
+                    hostname: None,
+                    message_filter: Some(error_name),
+                    max_level: Some("Warning".to_string()),
+                    limit: None,
+                    start: start_time,
+                    end: end_time,
+                },
             )),
     ));
-    app.focus_name("error_logs");
 }
 
 impl ViewProvider for ErrorsViewProvider {
@@ -87,7 +82,7 @@ impl ViewProvider for ErrorsViewProvider {
     }
 
     fn show(&self, app: &mut App, context: ContextArc, _instance: Option<&str>) {
-        if app.focus_name("errors") {
+        if app.workspace().focus_slot("errors") {
             return;
         }
 
@@ -138,6 +133,6 @@ impl ViewProvider for ErrorsViewProvider {
         view.get_inner_mut().set_title("errors");
         view.get_inner_mut().set_bar_columns(vec![("bar", "total")]);
 
-        app.present_view("errors", view.with_name("errors").full_screen());
+        app.present_view("errors", view.full_screen());
     }
 }

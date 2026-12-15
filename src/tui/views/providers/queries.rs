@@ -1,7 +1,7 @@
 use crate::{
     interpreter::{ContextArc, options::ChDigViews},
     tui::{
-        App, Nameable, Navigation, Resizable, ViewProvider,
+        App, Navigation, Resizable, ViewProvider,
         views::queries_view::{QueriesView, Type as ProcessesType},
     },
 };
@@ -40,16 +40,13 @@ fn show_queries_view(
     name: &str,
     title: &str,
 ) {
-    if app.focus_name(name) {
+    if app.workspace().focus_slot(name) {
         return;
     }
 
-    app.present_view(
-        name,
-        QueriesView::new(context, processes_type, name, title)
-            .with_name(name)
-            .full_screen(),
-    );
+    let (view, handle) = QueriesView::new(context, processes_type, name, title);
+    app.present_view(name, view.full_screen());
+    app.workspace().attach_queries(handle);
 }
 
 pub struct SlowQueryLogViewProvider;

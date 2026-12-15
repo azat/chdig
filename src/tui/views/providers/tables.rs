@@ -5,8 +5,8 @@ use crate::{
         options::ChDigViews,
     },
     tui::{
-        App, Canvas, Component, Dialog, Event, EventResult, Nameable, Navigation, Resizable,
-        SizeConstraint, ViewProvider,
+        App, Canvas, Component, Dialog, Event, EventResult, Navigation, Resizable, SizeConstraint,
+        ViewProvider,
         actions::ActionDescription,
         fuzzy_actions,
         views::{
@@ -33,7 +33,7 @@ impl ViewProvider for TablesViewProvider {
     }
 
     fn show(&self, app: &mut App, context: ContextArc, _instance: Option<&str>) {
-        if app.focus_name("tables") {
+        if app.workspace().focus_slot("tables") {
             return;
         }
 
@@ -134,7 +134,7 @@ impl ViewProvider for TablesViewProvider {
             });
         view.get_inner_mut().set_title("Tables");
 
-        app.present_view("tables", view.with_name("tables").full_screen());
+        app.present_view("tables", view.full_screen());
     }
 }
 

@@ -31,6 +31,7 @@ pub mod tabs;
 pub mod text;
 pub mod text_search;
 pub mod views;
+pub mod workspace;
 
 pub use app::{App, LayerId, TerminalGuard, UiCallback, UiSink};
 pub use component::{

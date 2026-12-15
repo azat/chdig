@@ -3,7 +3,7 @@ use super::{Presentation, QueryTableSpec, TableFilterParams, escape_sql_string};
 use crate::{
     interpreter::{ContextArc, TextLogArguments, options::ChDigViews},
     tui::{
-        App, Dialog, Event, NamedView, Navigation, ViewProvider,
+        App, Dialog, Event, Navigation, ViewProvider,
         actions::ActionDescription,
         fuzzy_actions,
         views::sql_query_view::{Field, Row as QueryResultRow},
@@ -124,10 +124,7 @@ fn insert_log_window(start_sql: &str, end_sql: &str) -> String {
 }
 
 fn present_text_log(app: &mut App, context: ContextArc, args: TextLogArguments) {
-    let log_view = NamedView::new(
-        "asynchronous_insert_logs",
-        TextLogView::new("asynchronous_insert_logs", context, args),
-    );
+    let log_view = TextLogView::new("asynchronous_insert_logs", context, args);
     app.present_logs("asynchronous_insert_logs", "Logs:", log_view);
 }
 

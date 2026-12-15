@@ -242,6 +242,7 @@ type InnerHandler<V> = Box<dyn Fn(&mut V, &Event) -> Option<EventResult> + Send 
 /// Wrapper attaching extra event handlers to a view (cursive's OnEventView).
 pub struct OnEventView<V> {
     inner: V,
+    actions: Vec<super::actions::ViewAction>,
     receivers: Vec<Receiver<V>>,
     pre: Vec<(Event, PlainHandler)>,
     pre_inner: Vec<(Event, InnerHandler<V>)>,
@@ -255,6 +256,7 @@ impl<V: Component> OnEventView<V> {
     pub fn new(inner: V) -> Self {
         Self {
             inner,
+            actions: Vec::new(),
             receivers: Vec::new(),
             pre: Vec::new(),
             pre_inner: Vec::new(),
@@ -265,6 +267,33 @@ impl<V: Component> OnEventView<V> {
 
     pub fn get_inner_mut(&mut self) -> &mut V {
         &mut self.inner
+    }
+
+    /// Shortcuts and menus share one typed handler. Only its weak invocation
+    /// capability and display metadata leave this component.
+    pub fn action(
+        &mut self,
+        text: impl Into<std::sync::Arc<str>>,
+        event: impl Into<Event>,
+        handler: impl Fn(&mut V) -> anyhow::Result<Option<EventResult>> + Send + Sync + 'static,
+    ) {
+        let event = event.into();
+        let run = std::sync::Arc::new(move |v: &mut V| match handler(v) {
+            Ok(result) => result,
+            Err(error) => Some(EventResult::with_cb_once(move |app| {
+                app.add_layer(super::Dialog::info(error.to_string()))
+            })),
+        });
+        let shortcut = run.clone();
+        self.set_on_event_inner(event.clone(), move |v, _| shortcut(v));
+        let target = self.listen(move |v, ()| run(v).unwrap_or(EventResult::Ignored));
+        self.actions.push(super::actions::ViewAction {
+            description: super::actions::ActionDescription {
+                text: text.into(),
+                event,
+            },
+            target,
+        });
     }
 
     /// Bind while V is known. The sender knows only M; wrapping the returned
@@ -339,6 +368,10 @@ impl<V: Component> OnEventView<V> {
 }
 
 impl<V: Component + 'static> Component for OnEventView<V> {
+    fn actions(&mut self, out: &mut Vec<super::actions::ViewAction>) {
+        out.extend(self.actions.iter().cloned());
+        self.inner.actions(out);
+    }
     fn receive(&mut self) -> Option<EventResult> {
         self.receivers
             .iter()

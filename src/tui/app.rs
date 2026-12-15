@@ -159,7 +159,8 @@ pub(crate) struct Dialogs {
 pub struct App {
     next_layer: u64,
     pub(crate) dialogs: Dialogs,
-    root: Option<Boxed>,
+    pub state: super::workspace::AppState,
+    pub(crate) root: Option<super::workspace::Workspace>,
     layers: Vec<Layer>,
     global_callbacks: Vec<(Event, Callback)>,
     cb_sink: UiSink,
@@ -183,6 +184,7 @@ impl App {
         let (waker, wake_source) = waker::pair();
         Self {
             root: None,
+            state: Default::default(),
             next_layer: 0,
             dialogs: Dialogs::default(),
             layers: Vec::new(),
@@ -242,7 +244,13 @@ impl App {
 
     /// The base fullscreen view (the first `add_fullscreen_layer`).
     pub fn set_root<V: Component + 'static>(&mut self, view: V) {
-        self.root = Some(Boxed::new(view));
+        let mut root = super::workspace::Workspace::default();
+        root.layout(super::mux::Layout::leaf(view));
+        self.root = Some(root);
+    }
+
+    pub fn workspace(&mut self) -> &mut super::workspace::Workspace {
+        self.root.get_or_insert_with(Default::default)
     }
 
     fn push_layer(&mut self, view: Boxed, position: LayerPosition) -> LayerId {
@@ -359,7 +367,7 @@ impl App {
                 super::component::call_on_any(layer.view.0.as_mut(), name, &mut visit);
             }
             if let Some(root) = &mut self.root {
-                super::component::call_on_any(root.0.as_mut(), name, &mut visit);
+                super::component::call_on_any(root, name, &mut visit);
             }
         }
         result
@@ -395,7 +403,7 @@ impl App {
             super::component::call_on_any(layer.view.0.as_mut(), name, &mut visit);
         }
         if let Some(root) = &mut self.root {
-            super::component::call_on_any(root.0.as_mut(), name, &mut visit);
+            super::component::call_on_any(root, name, &mut visit);
         }
         found
     }
@@ -506,7 +514,7 @@ impl App {
                 changed
             }
             if let Some(root) = &mut self.root {
-                any |= sync_tree(root.0.as_mut());
+                any |= sync_tree(root);
             }
             for layer in &mut self.layers {
                 any |= sync_tree(layer.view.0.as_mut());

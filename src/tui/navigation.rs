@@ -5,16 +5,13 @@ use crate::interpreter::{
 };
 use crate::tui::{
     self, App, Component, Dialog, DummyView, EditView, Event, EventResult, Key, LinearLayout,
-    Nameable, NamedView, OnEventView, Resizable, SelectView, TextView,
-    component::call_on_any,
-    mux::{self, Mux},
+    OnEventView, Resizable, SelectView, TextView, mux,
     style::{Color, Modifier, Style, StyledString},
     views::flamelens_view::FlamelensView,
 };
-use anyhow::Result;
+
 use chrono::{DateTime, Local};
 use ratatui::layout::{Rect, Size};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Placeholder content of a freshly split pane. It must be focusable so that
@@ -46,33 +43,6 @@ impl Component for PaneStub {
     }
 }
 
-/// Whether the focused pane subtree contains a view named `name`.
-fn focused_pane_contains(app: &mut App, name: &str) -> bool {
-    app.call_on_name("panes", |mux: &mut Mux| {
-        let mut found = false;
-        if let Some(v) = mux.active_view_mut() {
-            call_on_any(v, name, &mut |_| found = true);
-        }
-        found
-    })
-    .unwrap_or(false)
-}
-
-/// Owners of view actions that live in the focused pane. Actions of views in
-/// other panes are hidden until those panes are focused (their key bindings
-/// only fire there anyway, since events follow the focus path).
-fn focused_action_owners(app: &mut App) -> HashSet<Arc<str>> {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
-    let owners: HashSet<Arc<str>> = {
-        let ctx = context.lock().unwrap();
-        ctx.view_actions.iter().map(|a| a.owner.clone()).collect()
-    };
-    owners
-        .into_iter()
-        .filter(|o| focused_pane_contains(app, o))
-        .collect()
-}
-
 /// `1` in cluster mode, like top(1): the per-host rows of the summary header
 fn toggle_summary_per_host(app: &mut App) {
     let context = app.user_data::<ContextArc>().unwrap().clone();
@@ -81,17 +51,15 @@ fn toggle_summary_per_host(app: &mut App) {
         ctx.options.view.summary_per_host = !ctx.options.view.summary_per_host;
         ctx.options.view.summary_per_host
     };
-    app.call_on_name(
-        "summary",
-        |view: &mut crate::tui::views::summary_view::SummaryView| view.set_per_host(enabled),
-    );
+    if let Some(view) = &mut app.workspace().summary {
+        view.set_per_host(enabled);
+    }
 }
 
 fn adjust_summary_hosts(app: &mut App, delta: i32) {
-    app.call_on_name(
-        "summary",
-        |view: &mut crate::tui::views::summary_view::SummaryView| view.adjust_host_rows(delta),
-    );
+    if let Some(view) = &mut app.workspace().summary {
+        view.adjust_host_rows(delta);
+    }
 }
 
 fn toggle_debug_metrics(app: &mut App) {
@@ -149,7 +117,7 @@ fn fold_split(
 }
 
 /// Left-menu select list with vim-style j/k navigation.
-fn menu_select(select: SelectView) -> NamedView<OnEventView<SelectView>> {
+fn menu_select(select: SelectView) -> OnEventView<SelectView> {
     OnEventView::new(select)
         .on_pre_event_inner('k', |s: &mut SelectView, _| {
             s.select_up(1);
@@ -159,7 +127,6 @@ fn menu_select(select: SelectView) -> NamedView<OnEventView<SelectView>> {
             s.select_down(1);
             Some(EventResult::consumed())
         })
-        .with_name("actions_select")
 }
 
 fn make_menu_text() -> StyledString {
@@ -253,31 +220,13 @@ pub trait Navigation {
     fn set_statusbar_content(&mut self, content: impl Into<StyledString>);
     fn set_statusbar_connection(&mut self, content: impl Into<StyledString>);
     fn set_statusbar_debug(&mut self, content: impl Into<StyledString>);
-
-    fn call_on_name_or_render_error<V, F>(&mut self, name: &str, callback: F)
-    where
-        V: Component,
-        F: FnOnce(&mut V) -> Result<()>;
 }
 
 impl Navigation for App {
     fn pop_ui(&mut self) -> bool {
-        // Close left menu
-        let mut has_left_menu = false;
-        self.call_on_name("left_menu", |left_menu_view: &mut LinearLayout| {
-            if !left_menu_view.is_empty() {
-                left_menu_view
-                    .remove_child(left_menu_view.len() - 1)
-                    .expect("No child view to remove");
-                has_left_menu = true;
-            }
-        });
-        // Once at a time
-        if has_left_menu {
-            self.focus_name("main");
+        if self.workspace().close_menu() {
             return true;
         }
-
         if self.screen_len() == 1 {
             return false;
         }
@@ -311,7 +260,7 @@ impl Navigation for App {
         }
 
         let reason = reason.map(str::to_string);
-        self.call_on_name("is_paused", |v: &mut TextView| {
+        {
             let mut text = StyledString::new();
             if is_paused {
                 let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -324,8 +273,8 @@ impl Navigation for App {
                     Style::default().add_modifier(Modifier::ITALIC),
                 );
             }
-            v.set_content(text);
-        });
+            self.state.paused.set(text);
+        }
     }
 
     fn refresh_view(&mut self) {
@@ -348,13 +297,13 @@ impl Navigation for App {
     }
 
     fn select_time_frame(&mut self) {
+        let start = tui::State::new(String::new());
+        let end = tui::State::new(String::new());
+        let start_edit = EditView::new().bind(start.clone());
+        let end_edit = EditView::new().bind(end.clone());
         let on_submit = move |app: &mut App| {
-            let start = app
-                .call_on_name("start", |view: &mut EditView| view.get_content())
-                .unwrap();
-            let end = app
-                .call_on_name("end", |view: &mut EditView| view.get_content())
-                .unwrap();
+            let start = start.get();
+            let end = end.get();
 
             app.pop_layer();
 
@@ -389,11 +338,11 @@ impl Navigation for App {
                     ))
                     .child(DummyView)
                     .child(TextView::new("start:"))
-                    .child(EditView::new().with_name("start"))
+                    .child(start_edit)
                     .child(DummyView)
                     .child(TextView::new("end:"))
-                    .child(EditView::new().with_name("end")),
-                on_submit,
+                    .child(end_edit),
+                on_submit.clone(),
             ))
             .button("Submit", on_submit);
         self.add_layer(view);
@@ -404,34 +353,11 @@ impl Navigation for App {
         self.initialize_global_shortcuts(context.clone());
         self.initialize_views_menu(context.clone());
 
-        self.add_fullscreen_layer(
-            LinearLayout::horizontal()
-                .child(LinearLayout::vertical().with_name("left_menu"))
-                .child(
-                    LinearLayout::vertical()
-                        .child(
-                            LinearLayout::horizontal()
-                                .child(TextView::new(make_menu_text()).no_wrap())
-                                .child(TextView::empty().no_wrap().with_name("is_paused"))
-                                // Align status to the right
-                                .child(DummyView.full_width())
-                                // Empty until `!` toggles it — no visual cost when hidden.
-                                .child(TextView::empty().no_wrap().with_name("debug_status"))
-                                .child(TextView::empty().no_wrap().with_name("status"))
-                                .child(DummyView.fixed_width(1))
-                                .child(TextView::empty().no_wrap().with_name("connection"))
-                                .child(DummyView.fixed_width(1))
-                                .child(TextView::empty().no_wrap().with_name("version"))
-                                .fixed_height(1),
-                        )
-                        .child(
-                            crate::tui::views::summary_view::SummaryView::new(context.clone())
-                                .with_name("summary"),
-                        )
-                        .child(Mux::new().with_name("panes"))
-                        .with_name("main"),
-                ),
-        );
+        self.root = Some(tui::workspace::Workspace::new(
+            &self.state,
+            make_menu_text(),
+            tui::views::summary_view::SummaryView::new(context.clone()),
+        ));
 
         {
             let ctx = context.lock().unwrap();
@@ -474,14 +400,11 @@ impl Navigation for App {
 
         let mut views = Vec::new();
         let layout = stub_layout(&resolved, &mut views);
-        let ids = self
-            .call_on_name("panes", |mux: &mut Mux| mux.set_layout(layout))
-            .unwrap();
-
+        let ids = self.workspace().layout(layout);
         // present_view() replaces the focused pane, so focusing each stub in
         // turn puts every view into its slot.
         for (id, view) in ids.iter().zip(views.iter()) {
-            self.call_on_name("panes", |mux: &mut Mux| mux.set_focus(*id));
+            self.workspace().mux.set_focus(*id);
             let provider = context
                 .lock()
                 .unwrap()
@@ -502,7 +425,7 @@ impl Navigation for App {
                     .to_string()
             }
         };
-        self.focus_name(&focus_name);
+        self.workspace().focus_slot(&focus_name);
     }
 
     /// Ignore rustfmt max_width, otherwise callback actions looks ugly
@@ -570,8 +493,12 @@ impl Navigation for App {
     }
 
     fn show_help_dialog(&mut self) {
-        if self.has_view("help") {
-            self.pop_layer();
+        if self
+            .dialogs
+            .help
+            .take()
+            .is_some_and(|id| self.close_layer(id))
+        {
             return;
         }
 
@@ -584,7 +511,7 @@ impl Navigation for App {
         );
 
         {
-            let owners = focused_action_owners(self);
+            let actions = self.workspace().focused_actions();
             let context = self.user_data::<ContextArc>().unwrap().clone();
             let context = context.lock().unwrap();
 
@@ -594,11 +521,7 @@ impl Navigation for App {
             }
 
             text.append_styled("\nActions:\n\n", bold);
-            for shortcut in context
-                .view_actions
-                .iter()
-                .filter(|a| owners.contains(&a.owner))
-            {
+            for shortcut in actions {
                 text.append(shortcut.description.preview_styled());
             }
         }
@@ -626,7 +549,7 @@ impl Navigation for App {
             homepage = env!("CARGO_PKG_HOMEPAGE")
         ));
 
-        self.add_layer(Dialog::info(text).with_name("help"));
+        self.dialogs.help = Some(self.open_layer(Dialog::info(text)));
     }
 
     fn show_settings_dialog(&mut self) {
@@ -634,139 +557,53 @@ impl Navigation for App {
     }
 
     fn show_views(&mut self) {
-        let mut has_views = false;
+        if self.workspace().close_menu() {
+            return;
+        }
         let context = self.user_data::<ContextArc>().unwrap().clone();
-        self.call_on_name("left_menu", |left_menu_view: &mut LinearLayout| {
-            if !left_menu_view.is_empty() {
-                left_menu_view
-                    .remove_child(left_menu_view.len() - 1)
-                    .expect("No child view to remove");
-            } else {
-                let mut select = SelectView::new().autojump();
-                {
-                    let context = context.clone();
-                    select.set_on_submit(move |app: &mut App, selected_action: &String| {
-                        log::trace!("Switching to {:?}", selected_action);
-
-                        app.focus_name("main");
-                        {
-                            let action_callback = context
-                                .lock()
-                                .unwrap()
-                                .views_menu_actions
-                                .iter()
-                                .find(|x| *x.description.text == **selected_action)
-                                .unwrap()
-                                .callback
-                                .clone();
-                            action_callback.as_ref()(app);
-                        };
-
-                        app.call_on_name("left_menu", |left_menu_view: &mut LinearLayout| {
-                            left_menu_view
-                                .remove_child(left_menu_view.len() - 1)
-                                .expect("No child view to remove");
-                        });
-                    });
-                }
-
-                {
-                    let context = context.clone();
-                    let context = context.lock().unwrap();
-                    for action in context.views_menu_actions.iter() {
-                        select.add_item_str(action.description.text.to_string());
-                    }
-                }
-
-                left_menu_view.add_child(menu_select(select));
-
-                has_views = true;
+        let mut select = SelectView::new().autojump();
+        for action in &context.lock().unwrap().views_menu_actions {
+            select.add_item_str(action.description.text.to_string());
+        }
+        select.set_on_submit(move |app, selected: &String| {
+            app.workspace().close_menu();
+            let callback = context
+                .lock()
+                .unwrap()
+                .views_menu_actions
+                .iter()
+                .find(|a| *a.description.text == **selected)
+                .map(|a| a.callback.clone());
+            if let Some(cb) = callback {
+                cb(app);
             }
         });
-
-        if has_views {
-            self.focus_name("left_menu");
-        } else {
-            self.focus_name("main");
-        }
+        self.workspace().open_menu(menu_select(select));
     }
 
     fn show_actions(&mut self) {
-        let mut has_actions = false;
-        let owners = focused_action_owners(self);
-        let context = self.user_data::<ContextArc>().unwrap().clone();
-        self.call_on_name("left_menu", |left_menu_view: &mut LinearLayout| {
-            if !left_menu_view.is_empty() {
-                left_menu_view
-                    .remove_child(left_menu_view.len() - 1)
-                    .expect("No child view to remove");
-            } else {
-                let mut select = SelectView::new().autojump();
-                {
-                    let context = context.clone();
-                    select.set_on_submit(move |app: &mut App, selected_action: &String| {
-                        log::trace!("Triggering {:?} (from actions)", selected_action);
-
-                        app.focus_name("main");
-                        // Replay the action's event through the regular event
-                        // flow: the handler lives in the owning view's
-                        // OnEventView (same path as a shortcut press).
-                        let event = {
-                            let owners = focused_action_owners(app);
-                            let context = context.lock().unwrap();
-                            context
-                                .view_actions
-                                .iter()
-                                .find(|x| {
-                                    *x.description.text == **selected_action
-                                        && owners.contains(&x.owner)
-                                })
-                                .map(|x| x.description.event.clone())
-                        };
-                        if let Some(event) = event {
-                            app.on_event(event);
-                        }
-
-                        app.call_on_name("left_menu", |left_menu_view: &mut LinearLayout| {
-                            left_menu_view
-                                .remove_child(left_menu_view.len() - 1)
-                                .expect("No child view to remove");
-                        });
-                    });
-                }
-
-                {
-                    let context = context.clone();
-                    let context = context.lock().unwrap();
-                    let mut has_any = false;
-                    for action in context
-                        .view_actions
-                        .iter()
-                        .filter(|a| owners.contains(&a.owner))
-                    {
-                        select.add_item_str(action.description.text.to_string());
-                        has_any = true;
-                    }
-                    if !has_any {
-                        return;
-                    }
-                }
-
-                left_menu_view.add_child(menu_select(select));
-
-                has_actions = true;
+        if self.workspace().close_menu() {
+            return;
+        }
+        let actions = self.workspace().focused_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let mut select = SelectView::new().autojump();
+        for action in &actions {
+            select.add_item_str(action.description.text.to_string());
+        }
+        select.set_on_submit(move |app, selected: &String| {
+            app.workspace().close_menu();
+            if let Some(action) = actions.iter().find(|a| *a.description.text == **selected) {
+                action.invoke(app);
             }
         });
-
-        if has_actions {
-            self.focus_name("left_menu");
-        } else {
-            self.focus_name("main");
-        }
+        self.workspace().open_menu(menu_select(select));
     }
 
     fn show_fuzzy_actions(&mut self) {
-        let owners = focused_action_owners(self);
+        let actions = self.workspace().focused_actions();
         let context = self.user_data::<ContextArc>().unwrap().clone();
         let all_actions = {
             let context = context.lock().unwrap();
@@ -774,13 +611,7 @@ impl Navigation for App {
                 .global_actions
                 .iter()
                 .map(|x| &x.description)
-                .chain(
-                    context
-                        .view_actions
-                        .iter()
-                        .filter(|x| owners.contains(&x.owner))
-                        .map(|x| &x.description),
-                )
+                .chain(actions.iter().map(|a| &a.description))
                 .chain(context.views_menu_actions.iter().map(|x| &x.description))
                 .cloned()
                 .collect()
@@ -803,20 +634,8 @@ impl Navigation for App {
                 }
             }
 
-            // View callbacks: replay the action's event through the regular
-            // event flow (the handler lives in the owning view's OnEventView).
-            {
-                let owners = focused_action_owners(app);
-                let event = context
-                    .lock()
-                    .unwrap()
-                    .view_actions
-                    .iter()
-                    .find(|x| *x.description.text == *action_text && owners.contains(&x.owner))
-                    .map(|x| x.description.event.clone());
-                if let Some(event) = event {
-                    app.on_event(event);
-                }
+            if let Some(action) = actions.iter().find(|a| *a.description.text == *action_text) {
+                action.invoke(app);
             }
 
             // View menus
@@ -892,10 +711,8 @@ impl Navigation for App {
         // pane holding the slot outranks flamelens_pane: the result is
         // rendered into it in place.
         let slot: &str = target.as_deref().unwrap_or("flamelens");
-        let prev_focus = self
-            .call_on_name("panes", |mux: &mut Mux| mux.focus())
-            .unwrap();
-        let has_flamelens_pane = self.focus_name(slot);
+        let prev_focus = self.workspace().mux.focus();
+        let has_flamelens_pane = self.workspace().focus_slot(slot);
         if pane == FlamelensPane::Off && !has_flamelens_pane {
             // The updates keep flowing while the fullscreen loop blocks the
             // UI thread: the worker feeds the slot directly, not via UiSink
@@ -927,32 +744,27 @@ impl Navigation for App {
             return;
         }
 
-        let view = FlamelensView::new(fl, live, share).with_name(slot);
+        let view = FlamelensView::new(fl, live, share);
         if has_flamelens_pane {
             // present_view replaces the focused pane (focus_name above).
-            let slot_pane = self
-                .call_on_name("panes", |mux: &mut Mux| mux.focus())
-                .unwrap();
+            let slot_pane = self.workspace().mux.focus();
             self.present_view(slot, view);
             // A view pane filled in the background (layout startup) must not
             // steal focus; ad-hoc flamegraphs (no target) were just requested,
             // so moving focus to them is expected.
             if target.is_some() && slot_pane != prev_focus {
-                self.call_on_name("panes", |mux: &mut Mux| mux.set_focus(prev_focus));
+                self.workspace().mux.set_focus(prev_focus);
             }
             return;
         }
-        let mut view = Some(view);
-        self.call_on_name("panes", |mux: &mut Mux| {
-            let focused = mux.focus();
-            let view = view.take().unwrap();
-            if pane == FlamelensPane::Above {
-                mux.add_above(view, focused).unwrap();
-            } else {
-                mux.add_below(view, focused).unwrap();
-            }
-        });
-        self.focus_name(slot);
+        let mux = &mut self.workspace().mux;
+        let focused = mux.focus();
+        if pane == FlamelensPane::Above {
+            mux.add_above(PaneStub::new(), focused).unwrap();
+        } else {
+            mux.add_below(PaneStub::new(), focused).unwrap();
+        }
+        self.workspace().present(slot, view);
     }
 
     fn show_server_perfetto(&mut self) {
@@ -965,13 +777,13 @@ impl Navigation for App {
             )
         };
 
+        let start = tui::State::new(start_str);
+        let end = tui::State::new(end_str);
+        let start_edit = EditView::new().bind(start.clone());
+        let end_edit = EditView::new().bind(end.clone());
         let on_submit = move |app: &mut App| {
-            let start_str = app
-                .call_on_name("perfetto_start", |view: &mut EditView| view.get_content())
-                .unwrap();
-            let end_str = app
-                .call_on_name("perfetto_end", |view: &mut EditView| view.get_content())
-                .unwrap();
+            let start_str = start.get();
+            let end_str = end.get();
 
             let start = match start_str.parse::<crate::common::RelativeDateTime>() {
                 Ok(v) => v,
@@ -1008,20 +820,16 @@ impl Navigation for App {
                     .child(DummyView)
                     .child(TextView::new("start:"))
                     .child(
-                        EditView::new()
-                            .content(start_str)
-                            .with_name("perfetto_start")
+                        start_edit
                             .fixed_width(30),
                     )
                     .child(DummyView)
                     .child(TextView::new("end:"))
                     .child(
-                        EditView::new()
-                            .content(end_str)
-                            .with_name("perfetto_end")
+                        end_edit
                             .fixed_width(30),
                     ),
-                on_submit,
+                on_submit.clone(),
             ))
             .button("Export", on_submit)
             .button("Cancel", |app| {
@@ -1098,15 +906,13 @@ impl Navigation for App {
 
                                 // Other panes keep queries built with the old
                                 // host filter: collapse to a single pane.
-                                app.call_on_name("panes", |mux: &mut Mux| {
-                                    let focused = mux.focus();
-                                    for id in mux.panes() {
-                                        if id != focused {
-                                            mux.remove_id(id).unwrap();
-                                        }
+                                let workspace = app.workspace();
+                                let focused = workspace.mux.focus();
+                                for id in workspace.mux.panes() {
+                                    if id != focused {
+                                        workspace.close(id);
                                     }
-                                    mux.set_focus(focused);
-                                });
+                                }
                                 app.drop_main_view();
                                 provider.show(app, context_arc.clone(), None);
 
@@ -1133,33 +939,14 @@ impl Navigation for App {
             self.pop_layer();
         }
 
-        // The lone pane cannot be removed from the Mux, so "dropping" is
-        // replacing the pane content with a placeholder (removal is
-        // add-new-then-remove-old, as in present_view).
-        self.call_on_name("panes", |mux: &mut Mux| {
-            let old = mux.focus();
-            if mux.active_view().is_some() {
-                mux.add_right_of(DummyView, old).unwrap();
-                mux.remove_id(old).unwrap();
-            }
-        });
+        self.workspace().present("", DummyView);
     }
 
-    fn present_view<V: Component + 'static>(&mut self, focus: &str, view: V) {
+    fn present_view<V: Component>(&mut self, slot: &str, view: V) {
         while self.screen_len() > 1 {
             self.pop_layer();
         }
-
-        let mut view = Some(view);
-        self.call_on_name("panes", |mux: &mut Mux| {
-            let old = mux.focus();
-            let replace = mux.active_view().is_some();
-            mux.add_right_of(view.take().unwrap(), old).unwrap();
-            if replace {
-                mux.remove_id(old).unwrap();
-            }
-        });
-        self.focus_name(focus);
+        self.workspace().present(slot, view);
     }
 
     fn present_logs<V: Component + 'static>(&mut self, view_name: &str, title: &str, view: V) {
@@ -1179,63 +966,39 @@ impl Navigation for App {
 
         if in_dialog {
             self.add_layer(Dialog::around(content));
-            self.focus_name(view_name);
-        } else if self.focus_name(view_name) {
-            // Two views with one name would both receive the worker updates:
-            // replace the existing one in place (present_view replaces the
-            // focused pane).
-            self.present_view(view_name, content);
         } else {
-            let mut content = Some(content);
-            self.call_on_name("panes", |mux: &mut Mux| {
-                let focused = mux.focus();
-                mux.add_right_of(content.take().unwrap(), focused).unwrap();
-            });
-            self.focus_name(view_name);
+            if !self.workspace().focus_slot(view_name) {
+                let mux = &mut self.workspace().mux;
+                mux.add_right_of(PaneStub::new(), mux.focus()).unwrap();
+            }
+            self.workspace().present(view_name, content);
         }
     }
 
     fn split_pane(&mut self, below: bool) {
-        let added = self
-            .call_on_name("panes", |mux: &mut Mux| {
-                let focused = mux.focus();
-                // Nothing to split while the first view is not shown yet
-                if mux.active_view().is_none() {
-                    return false;
-                }
-                if below {
-                    mux.add_below(PaneStub::new(), focused).unwrap();
-                } else {
-                    mux.add_right_of(PaneStub::new(), focused).unwrap();
-                }
-                true
-            })
-            .unwrap_or(false);
-        if added {
-            self.show_views();
+        let mux = &mut self.workspace().mux;
+        if mux.active_view().is_none() {
+            return;
         }
+        if below {
+            mux.add_below(PaneStub::new(), mux.focus()).unwrap();
+        } else {
+            mux.add_right_of(PaneStub::new(), mux.focus()).unwrap();
+        }
+        self.show_views();
     }
 
     fn close_pane(&mut self) -> bool {
-        self.call_on_name("panes", |mux: &mut Mux| {
-            let focused = mux.focus();
-            mux.remove_id(focused).is_ok()
-        })
-        .unwrap_or(false)
+        let workspace = self.workspace();
+        workspace.close(workspace.mux.focus())
     }
 
     fn set_statusbar_version(&mut self, main_content: impl Into<StyledString>) {
         let content: StyledString = main_content.into();
-        self.call_on_name("version", |text_view: &mut TextView| {
-            let mut styled = StyledString::new();
-            // NOTE: may not work in some terminals
-            styled.append_styled(
-                content.source(),
-                Style::default().add_modifier(Modifier::DIM),
-            );
-            text_view.set_content(styled);
-        })
-        .expect("version");
+        self.state.version.set(StyledString::styled(
+            content.source(),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
     }
 
     fn set_statusbar_content(&mut self, content: impl Into<StyledString>) {
@@ -1248,14 +1011,10 @@ impl Navigation for App {
         // the other row elements so both the head and the progress survive.
         let width = self.screen_size().width as usize;
         let menu = make_menu_text().source().chars().count();
-        let side = |app: &mut Self, name: &str| {
-            app.call_on_name(name, |v: &mut TextView| {
-                v.get_content().source().chars().count()
-            })
-            .unwrap_or(0)
-        };
-        // menu, two fixed_width(1) separators, connection and version.
-        let reserved = menu + 2 + side(self, "connection") + side(self, "version");
+        let reserved = menu
+            + 2
+            + self.state.connection.get().source().chars().count()
+            + self.state.version.get().source().chars().count();
         let budget = width.saturating_sub(reserved);
 
         // width == 0 before the first draw (and in headless tests): leave the
@@ -1266,45 +1025,17 @@ impl Navigation for App {
             }
             _ => content,
         };
-        self.call_on_name("status", |text_view: &mut TextView| {
-            text_view.set_content(content);
-        })
-        .expect("set_status")
+        self.state.status.set(content);
     }
-
     fn set_statusbar_connection(&mut self, content: impl Into<StyledString>) {
-        let content: StyledString = content.into();
-        self.call_on_name("connection", |text_view: &mut TextView| {
-            text_view.set_content(content);
-        })
-        .expect("connection");
+        self.state.connection.set(content.into());
     }
-
     fn set_statusbar_debug(&mut self, content: impl Into<StyledString>) {
-        let content: StyledString = content.into();
-        self.call_on_name("debug_status", |text_view: &mut TextView| {
-            let src = content.source();
-            if src.is_empty() {
-                text_view.set_content("");
-                return;
-            }
-            // Trailing space keeps the debug text from butting against the next
-            // status-bar element; gray makes it visually distinct from the main
-            // "status" message (which is full-intensity white).
-            let mut styled = StyledString::new();
-            styled.append_styled(format!("{} ", src), Style::default().fg(Color::DarkGray));
-            text_view.set_content(styled);
+        let src = content.into().source();
+        self.state.debug.set(if src.is_empty() {
+            StyledString::new()
+        } else {
+            StyledString::styled(format!("{src} "), Style::default().fg(Color::DarkGray))
         });
-    }
-
-    fn call_on_name_or_render_error<V, F>(&mut self, name: &str, callback: F)
-    where
-        V: Component,
-        F: FnOnce(&mut V) -> Result<()>,
-    {
-        let ret = self.call_on_name(name, callback);
-        if let Some(Err(err)) = ret {
-            self.add_layer(Dialog::info(err.to_string()));
-        }
     }
 }

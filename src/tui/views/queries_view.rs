@@ -24,7 +24,7 @@ use crate::interpreter::{
 use crate::model::{Model, ModelContext, ModelHandle, ModelMessage};
 use crate::tui::app::App;
 use crate::tui::clipboard;
-use crate::tui::component::{Canvas, Component, DummyView, Nameable, NamedView, OnEventView};
+use crate::tui::component::{Canvas, Component, DummyView, OnEventView};
 use crate::tui::dialog::Dialog;
 use crate::tui::event::{Event, EventResult};
 use crate::tui::linear::LinearLayout;
@@ -554,6 +554,24 @@ impl Model for QueriesModel {
     }
 }
 
+enum QueryCommand {
+    Filter(String),
+    Columns(crate::tui::State<Vec<String>>),
+}
+
+#[derive(Clone)]
+pub(crate) struct QueriesHandle(crate::tui::ViewHandle<QueryCommand>);
+impl QueriesHandle {
+    pub fn set_filter(&self, app: &mut App, text: &str) -> bool {
+        self.0.send(app, QueryCommand::Filter(text.into()))
+    }
+    pub fn columns(&self, app: &mut App) -> Vec<String> {
+        let result = crate::tui::State::default();
+        self.0.send(app, QueryCommand::Columns(result.clone()));
+        result.get()
+    }
+}
+
 pub struct QueriesView {
     context: ContextArc,
     model: ModelHandle<QueriesModel>,
@@ -915,23 +933,20 @@ impl QueriesView {
                 app.present_logs(
                     "query_log",
                     "Logs:",
-                    NamedView::new(
+                    TextLogView::new(
                         "query_log",
-                        TextLogView::new(
-                            "query_log",
-                            context_copy,
-                            TextLogArguments {
-                                query_ids_subquery: None,
-                                query_ids: Some(query_ids),
-                                logger_names: None,
-                                hostname: None,
-                                message_filter: None,
-                                max_level: None,
-                                limit: None,
-                                start: min_query_start_microseconds,
-                                end: RelativeDateTime::from(max_query_end_microseconds),
-                            },
-                        ),
+                        context_copy,
+                        TextLogArguments {
+                            query_ids_subquery: None,
+                            query_ids: Some(query_ids),
+                            logger_names: None,
+                            hostname: None,
+                            message_filter: None,
+                            max_level: None,
+                            limit: None,
+                            start: min_query_start_microseconds,
+                            end: RelativeDateTime::from(max_query_end_microseconds),
+                        },
                     ),
                 );
             }))
@@ -977,7 +992,7 @@ impl QueriesView {
                 .send(Box::new(move |app: &mut App| {
                     app.add_layer(
                         Dialog::around(
-                            QueryView::new_diff(queries, "process")
+                            QueryView::new_diff(queries)
                                 .resized(SizeConstraint::AtLeast(120), SizeConstraint::AtLeast(35)),
                         )
                         .title("Profile Events Diff"),
@@ -994,7 +1009,7 @@ impl QueriesView {
                 .send(Box::new(move |app: &mut App| {
                     app.add_layer(
                         Dialog::around(
-                            QueryView::new(selected_query, "process", &context)
+                            QueryView::new(selected_query, &context)
                                 .resized(SizeConstraint::AtLeast(120), SizeConstraint::AtLeast(35)),
                         )
                         .title("Profile Events"),
@@ -1179,7 +1194,7 @@ impl QueriesView {
 
     /// Values of a string filter field among the loaded rows, most frequent
     /// first (the completion candidates).
-    pub fn filter_values(&self, field: FilterField) -> Vec<String> {
+    fn filter_values(items: &QuerySet, field: FilterField) -> Vec<String> {
         const KINDS: &[&str] = &[
             "Select",
             "Insert",
@@ -1209,7 +1224,7 @@ impl QueriesView {
         }
         if field == FilterField::PROFILE_EVENT_NAMES || field == FilterField::SETTING_NAMES {
             let mut names = BTreeSet::new();
-            for query in self.items.values() {
+            for query in items.values() {
                 if field == FilterField::PROFILE_EVENT_NAMES {
                     names.extend(query.profile_events.keys().cloned());
                 } else {
@@ -1219,7 +1234,7 @@ impl QueriesView {
             return names.into_iter().collect();
         }
         let mut counts = HashMap::<String, usize>::new();
-        for query in self.items.values() {
+        for query in items.values() {
             let value = match field {
                 FilterField::Setting(name) => query.settings.get(name).cloned().unwrap_or_default(),
                 FilterField::User => query.user.clone(),
@@ -1441,7 +1456,6 @@ impl QueriesView {
                                 query,
                             )
                             .unwrap_or_else(|_| panic!("Cannot get {}", table))
-                            .with_name(table)
                             .resized(SizeConstraint::AtLeast(160), SizeConstraint::AtLeast(40)),
                         ),
                 ));
@@ -1591,8 +1605,7 @@ impl QueriesView {
                     },
                 );
                 app.add_layer(Dialog::around(
-                    view.with_name(view_name)
-                        .resized(SizeConstraint::AtLeast(120), SizeConstraint::AtLeast(35)),
+                    view.resized(SizeConstraint::AtLeast(120), SizeConstraint::AtLeast(35)),
                 ));
             }))
             .unwrap();
@@ -1702,8 +1715,7 @@ impl QueriesView {
                     );
                 }
                 app.add_layer(Dialog::around(
-                    view.with_name(view_name)
-                        .resized(SizeConstraint::AtLeast(160), SizeConstraint::AtLeast(35)),
+                    view.resized(SizeConstraint::AtLeast(160), SizeConstraint::AtLeast(35)),
                 ));
             }))
             .unwrap();
@@ -1772,7 +1784,6 @@ impl QueriesView {
                                 query,
                             )
                             .unwrap_or_else(|_| panic!("Cannot get {}", table))
-                            .with_name(table)
                             .resized(SizeConstraint::AtLeast(160), SizeConstraint::AtLeast(40)),
                         ),
                 ));
@@ -1784,41 +1795,13 @@ impl QueriesView {
 
     /// Ignore rustfmt max_width, otherwise callback actions looks ugly
     #[rustfmt::skip]
-    pub fn new(
+    pub(crate) fn new(
         context: ContextArc,
         processes_type: Type,
         view_name: &str,
         title: &str,
-    ) -> OnEventView<Self> {
+    ) -> (OnEventView<Self>, QueriesHandle) {
         let view_name: Arc<str> = Arc::from(view_name);
-
-        // Macro to simplify adding view actions
-        macro_rules! add_action {
-            // With shortcut and method arguments
-            ($ctx:expr, $view:expr, $desc:expr, $shortcut:expr, $method:ident($($args:expr),*)) => {
-                $ctx.add_view_action($view, view_name.clone(), $desc, $shortcut, |v| {
-                    v.downcast_mut::<QueriesView>().unwrap().$method($($args),*)
-                })
-            };
-            // Without shortcut but with method arguments
-            ($ctx:expr, $view:expr, $desc:expr, $method:ident($($args:expr),*)) => {
-                $ctx.add_view_action_without_shortcut($view, view_name.clone(), $desc, |v| {
-                    v.downcast_mut::<QueriesView>().unwrap().$method($($args),*)
-                })
-            };
-            // With shortcut (char or Event), no arguments
-            ($ctx:expr, $view:expr, $desc:expr, $shortcut:expr, $method:ident) => {
-                $ctx.add_view_action($view, view_name.clone(), $desc, $shortcut, |v| {
-                    v.downcast_mut::<QueriesView>().unwrap().$method()
-                })
-            };
-            // Without shortcut, no arguments
-            ($ctx:expr, $view:expr, $desc:expr, $method:ident) => {
-                $ctx.add_view_action_without_shortcut($view, view_name.clone(), $desc, |v| {
-                    v.downcast_mut::<QueriesView>().unwrap().$method()
-                })
-            };
-        }
 
         let delay = context.lock().unwrap().options.view.delay_interval;
 
@@ -1935,35 +1918,11 @@ impl QueriesView {
             let query_columns = ctx.queries_columns_mut(&reorder_view_name);
             *query_columns = reordered_query_columns(query_columns, &order);
         });
-        let submit_view_name = view_name.clone();
-        table.set_on_submit(move |app, _row, _index| {
-            let context = app.user_data::<ContextArc>().unwrap().clone();
-            let query_actions = context
-                .lock()
-                .unwrap()
-                .view_actions
-                .iter()
-                .filter(|x| x.owner == submit_view_name)
-                .map(|x| &x.description)
-                .cloned()
-                .collect();
-
-            let view_name = submit_view_name.clone();
-            crate::tui::fuzzy_actions(app, query_actions, move |app, action_text| {
-                log::trace!("Triggering {:?} (from query row submit)", action_text);
-
-                // Replay the action's event through the regular event flow
-                // (the handler lives in this view's OnEventView).
-                let event = context
-                    .lock()
-                    .unwrap()
-                    .view_actions
-                    .iter()
-                    .find(|x| *x.description.text == *action_text && x.owner == view_name)
-                    .map(|x| x.description.event.clone());
-                if let Some(event) = event {
-                    app.on_event(event);
-                }
+        table.set_on_submit(move |app, _, _| {
+            let actions = app.workspace().focused_actions();
+            let descriptions = actions.iter().map(|a| a.description.clone()).collect();
+            crate::tui::fuzzy_actions(app, descriptions, move |app, text| {
+                if let Some(action) = actions.iter().find(|a| *a.description.text == *text) { action.invoke(app); }
             });
         });
 
@@ -2063,90 +2022,74 @@ impl QueriesView {
         // - space - multiquery selection (KILL, flamegraphs, logs, ...)
         let mut event_view = OnEventView::new(processes_view);
 
-        log::debug!("Adding views actions");
-        let mut context = context.lock().unwrap();
-
-        //
+        let handle = QueriesHandle(event_view.listen(|view, message| {
+            match message {
+                QueryCommand::Filter(text) => view.set_filter(&text),
+                QueryCommand::Columns(result) => result.set(view.column_candidates()),
+            }
+            EventResult::consumed()
+        }));
+        let filters = handle.clone();
         // NOTE: Place most common first
         //
-        add_action!(context, &mut event_view, "Query logs", 'l', action_show_query_logs);
-        add_action!(context, &mut event_view, "Query live flamegraph", 'L', action_show_flamegraph(None));
-        add_action!(context, &mut event_view, "Query profile events", action_query_profile_events);
-        add_action!(context, &mut event_view, "Query details", action_query_details);
-        add_action!(context, &mut event_view, "Query CPU flamegraph", action_show_flamegraph(Some(TraceType::CPU)));
-        add_action!(context, &mut event_view, "Query Real flamegraph", action_show_flamegraph(Some(TraceType::Real)));
-        add_action!(context, &mut event_view, "Query memory flamegraph", action_show_flamegraph(Some(TraceType::Memory)));
-        add_action!(context, &mut event_view, "Query memory sample flamegraph", action_show_flamegraph(Some(TraceType::MemorySample)));
-        add_action!(context, &mut event_view, "Query jemalloc sample flamegraph", action_show_flamegraph(Some(TraceType::JemallocSample)));
-        add_action!(context, &mut event_view, "Query MemoryAllocatedWithoutCheck flamegraph", action_show_flamegraph(Some(TraceType::MemoryAllocatedWithoutCheck)));
-        add_action!(context, &mut event_view, "Query events flamegraph", action_show_flamegraph(Some(TraceType::ProfileEvent)));
-        add_action!(context, &mut event_view, "Export to Perfetto", action_export_perfetto);
-        add_action!(context, &mut event_view, "Edit query and execute", Event::AltChar('E'), action_edit_query_and_execute);
-        add_action!(context, &mut event_view, "Show query", 'S', action_show_query);
-        add_action!(context, &mut event_view, "Copy query to clipboard", 'y', action_copy_query);
-        add_action!(context, &mut event_view, "EXPLAIN SYNTAX", 's', action_explain_syntax);
-        add_action!(context, &mut event_view, "EXPLAIN PLAN", 'e', action_explain_plan);
-        add_action!(context, &mut event_view, "EXPLAIN PIPELINE", 'E', action_explain_pipeline);
-        let filter_view_name = view_name.clone();
-        context.add_view_action(&mut event_view, view_name.clone(), "Filter", '/', move |_v| {
-            let view_name = filter_view_name.clone();
-            return Ok(Some(EventResult::with_cb(move |app: &mut App| {
-                let initial = app
-                    .call_on_name(&view_name, |v: &mut OnEventView<QueriesView>| {
-                        v.get_inner_mut().filter_text()
-                    })
-                    .unwrap_or_default();
-                let edit_view_name = view_name.clone();
-                let on_edit = move |app: &mut App, text: &str| {
-                    app.call_on_name(&edit_view_name, |v: &mut OnEventView<QueriesView>| {
-                        v.get_inner_mut().set_filter(text);
-                    });
-                };
-                let suggest_view_name = view_name.clone();
-                let suggest = Arc::new(move |app: &mut App, text: &str, cursor: usize| {
-                    let view_name = suggest_view_name.clone();
-                    // The candidates come from the rows loaded so far
-                    let values = |field| {
-                        app.call_on_name(&view_name, |v: &mut OnEventView<QueriesView>| {
-                            v.get_inner_mut().filter_values(field)
-                        })
-                        .unwrap_or_default()
-                    };
-                    queries_filter::suggest(text, cursor, values)
+        event_view.action("Query logs", 'l', Self::action_show_query_logs);
+        event_view.action("Query live flamegraph", 'L', |v| v.action_show_flamegraph(None));
+        event_view.action("Query profile events", crate::tui::actions::synthetic_event(), Self::action_query_profile_events);
+        event_view.action("Query details", crate::tui::actions::synthetic_event(), Self::action_query_details);
+        event_view.action("Query CPU flamegraph", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph(Some(TraceType::CPU)));
+        event_view.action("Query Real flamegraph", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph(Some(TraceType::Real)));
+        event_view.action("Query memory flamegraph", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph(Some(TraceType::Memory)));
+        event_view.action("Query memory sample flamegraph", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph(Some(TraceType::MemorySample)));
+        event_view.action("Query jemalloc sample flamegraph", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph(Some(TraceType::JemallocSample)));
+        event_view.action("Query MemoryAllocatedWithoutCheck flamegraph", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph(Some(TraceType::MemoryAllocatedWithoutCheck)));
+        event_view.action("Query events flamegraph", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph(Some(TraceType::ProfileEvent)));
+        event_view.action("Export to Perfetto", crate::tui::actions::synthetic_event(), Self::action_export_perfetto);
+        event_view.action("Edit query and execute", Event::AltChar('E'), Self::action_edit_query_and_execute);
+        event_view.action("Show query", 'S', Self::action_show_query);
+        event_view.action("Copy query to clipboard", 'y', Self::action_copy_query);
+        event_view.action("EXPLAIN SYNTAX", 's', Self::action_explain_syntax);
+        event_view.action("EXPLAIN PLAN", 'e', Self::action_explain_plan);
+        event_view.action("EXPLAIN PIPELINE", 'E', Self::action_explain_pipeline);
+        event_view.action("Filter", '/', move |view| {
+            let initial = view.filter_text();
+            let items = view.items.clone();
+            let edit = filters.clone();
+            let submit = filters.clone();
+            Ok(Some(EventResult::with_cb_once(move |app| {
+                let on_edit = move |app: &mut App, text: &str| { edit.set_filter(app, text); };
+                let suggest = Arc::new(move |_: &mut App, text: &str, cursor: usize| {
+                    queries_filter::suggest(text, cursor, |field| Self::filter_values(&items, field))
                 });
-                let submit_view_name = view_name.clone();
                 let on_submit = move |app: &mut App, text: &str| {
-                    app.call_on_name(&submit_view_name, |v: &mut OnEventView<QueriesView>| {
-                        v.get_inner_mut().set_filter(text);
-                    });
+                    submit.set_filter(app, text);
                     app.pop_layer();
                 };
                 show_bottom_prompt_with_suggestions(app, "/", initial, on_edit, suggest, on_submit);
-            })));
+            })))
         });
-        add_action!(context, &mut event_view, "Select", ' ', action_select);
-        add_action!(context, &mut event_view, "Select all (toggle)", 'A', action_select_all);
-        add_action!(context, &mut event_view, "Show all queries", '-', action_show_all_queries);
+        event_view.action("Select", ' ', Self::action_select);
+        event_view.action("Select all (toggle)", 'A', Self::action_select_all);
+        event_view.action("Show all queries", '-', Self::action_show_all_queries);
         // It is handy to use "Shift-" after "Shift+" to go back, instead of just "-"
-        add_action!(context, &mut event_view, "Show all queries", '_', action_show_all_queries);
-        add_action!(context, &mut event_view, "Show queries on shards", '+', action_show_queries_on_shards);
-        add_action!(context, &mut event_view, "Query processors", action_query_processors);
-        add_action!(context, &mut event_view, "Query views", action_query_views);
-        add_action!(context, &mut event_view, "Query metric log", action_query_metric_log);
-        add_action!(context, &mut event_view, "Query threads", action_query_threads);
-        add_action!(context, &mut event_view, "Query CPU flamegraph diff (select 2 with <Space>)", action_show_flamegraph_diff(TraceType::CPU));
-        add_action!(context, &mut event_view, "Query Real flamegraph diff (select 2 with <Space>)", action_show_flamegraph_diff(TraceType::Real));
-        add_action!(context, &mut event_view, "Query memory flamegraph diff (select 2 with <Space>)", action_show_flamegraph_diff(TraceType::Memory));
-        add_action!(context, &mut event_view, "Query memory sample flamegraph diff (select 2 with <Space>)", action_show_flamegraph_diff(TraceType::MemorySample));
-        add_action!(context, &mut event_view, "Query jemalloc sample flamegraph diff (select 2 with <Space>)", action_show_flamegraph_diff(TraceType::JemallocSample));
-        add_action!(context, &mut event_view, "Query MemoryAllocatedWithoutCheck flamegraph diff (select 2 with <Space>)", action_show_flamegraph_diff(TraceType::MemoryAllocatedWithoutCheck));
-        add_action!(context, &mut event_view, "Query events flamegraph diff (select 2 with <Space>)", action_show_flamegraph_diff(TraceType::ProfileEvent));
-        add_action!(context, &mut event_view, "EXPLAIN INDEXES", 'I', action_explain_indexes);
-        add_action!(context, &mut event_view, "EXPLAIN PIPELINE graph=1 (share)", 'G', action_explain_pipeline_graph);
-        add_action!(context, &mut event_view, "KILL query (all selected with <Space>)", 'K', action_kill_query);
-        add_action!(context, &mut event_view, "Increase number of queries to render to 20", '(', action_increase_limit);
-        add_action!(context, &mut event_view, "Decrease number of queries to render to 20", ')', action_decrease_limit);
-        return event_view;
+        event_view.action("Show all queries", '_', Self::action_show_all_queries);
+        event_view.action("Show queries on shards", '+', Self::action_show_queries_on_shards);
+        event_view.action("Query processors", crate::tui::actions::synthetic_event(), Self::action_query_processors);
+        event_view.action("Query views", crate::tui::actions::synthetic_event(), Self::action_query_views);
+        event_view.action("Query metric log", crate::tui::actions::synthetic_event(), Self::action_query_metric_log);
+        event_view.action("Query threads", crate::tui::actions::synthetic_event(), Self::action_query_threads);
+        event_view.action("Query CPU flamegraph diff (select 2 with <Space>)", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph_diff(TraceType::CPU));
+        event_view.action("Query Real flamegraph diff (select 2 with <Space>)", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph_diff(TraceType::Real));
+        event_view.action("Query memory flamegraph diff (select 2 with <Space>)", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph_diff(TraceType::Memory));
+        event_view.action("Query memory sample flamegraph diff (select 2 with <Space>)", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph_diff(TraceType::MemorySample));
+        event_view.action("Query jemalloc sample flamegraph diff (select 2 with <Space>)", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph_diff(TraceType::JemallocSample));
+        event_view.action("Query MemoryAllocatedWithoutCheck flamegraph diff (select 2 with <Space>)", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph_diff(TraceType::MemoryAllocatedWithoutCheck));
+        event_view.action("Query events flamegraph diff (select 2 with <Space>)", crate::tui::actions::synthetic_event(), |v| v.action_show_flamegraph_diff(TraceType::ProfileEvent));
+        event_view.action("EXPLAIN INDEXES", 'I', Self::action_explain_indexes);
+        event_view.action("EXPLAIN PIPELINE graph=1 (share)", 'G', Self::action_explain_pipeline_graph);
+        event_view.action("KILL query (all selected with <Space>)", 'K', Self::action_kill_query);
+        event_view.action("Increase number of queries to render to 20", '(', Self::action_increase_limit);
+        event_view.action("Decrease number of queries to render to 20", ')', Self::action_decrease_limit);
+        (event_view, handle)
     }
 }
 
@@ -2205,21 +2148,12 @@ fn show_thread_profile_events(
     view.get_inner_mut()
         .set_title(format!("Thread {} profile events", thread_id));
     app.add_layer(Dialog::around(
-        view.with_name(view_name)
-            .resized(SizeConstraint::AtLeast(80), SizeConstraint::AtLeast(30)),
+        view.resized(SizeConstraint::AtLeast(80), SizeConstraint::AtLeast(30)),
     ));
 }
 
 impl Drop for QueriesView {
     fn drop(&mut self) {
-        log::debug!("Removing {} view actions", self.view_name);
-        // Only own actions: with panes the replacement view is constructed
-        // (and registers its actions) before this view is dropped.
-        self.context
-            .lock()
-            .unwrap()
-            .view_actions
-            .retain(|a| a.owner != self.view_name);
         self.table.retire_rows();
         let items = std::mem::take(&mut self.items);
         crate::model::background(move || drop(items));

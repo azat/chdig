@@ -1,7 +1,7 @@
 use crate::{
     interpreter::{ContextArc, options::ChDigViews},
     tui::{
-        App, Nameable, NamedView, Navigation, Resizable, ViewProvider,
+        App, Navigation, Resizable, ViewProvider,
         views::sql_query_view::{Row as QueryResultRow, SQLQueryView},
         views::text_log_view::TextLogView,
     },
@@ -25,7 +25,7 @@ impl ViewProvider for LoggerNamesViewProvider {
     }
 
     fn show(&self, app: &mut App, context: ContextArc, _instance: Option<&str>) {
-        if app.focus_name("logger_names") {
+        if app.workspace().focus_slot("logger_names") {
             return;
         }
 
@@ -75,23 +75,20 @@ impl ViewProvider for LoggerNamesViewProvider {
                 app.present_logs(
                     "logger_logs",
                     &format!("Logs for logger: {}", logger_name),
-                    NamedView::new(
+                    TextLogView::new(
                         "logger_logs",
-                        TextLogView::new(
-                            "logger_logs",
-                            context,
-                            crate::interpreter::TextLogArguments {
-                                query_ids_subquery: None,
-                                query_ids: None,
-                                logger_names: Some(vec![logger_name.clone()]),
-                                hostname: None,
-                                message_filter: None,
-                                max_level: None,
-                                limit: None,
-                                start: DateTime::<Local>::from(view_options.start),
-                                end: view_options.end,
-                            },
-                        ),
+                        context,
+                        crate::interpreter::TextLogArguments {
+                            query_ids_subquery: None,
+                            query_ids: None,
+                            logger_names: Some(vec![logger_name.clone()]),
+                            hostname: None,
+                            message_filter: None,
+                            max_level: None,
+                            limit: None,
+                            start: DateTime::<Local>::from(view_options.start),
+                            end: view_options.end,
+                        },
                     ),
                 );
             };
@@ -160,6 +157,6 @@ impl ViewProvider for LoggerNamesViewProvider {
         view.get_inner_mut().set_on_submit(logger_names_callback);
         view.get_inner_mut().set_title("Loggers");
 
-        app.present_view("logger_names", view.with_name("logger_names").full_screen());
+        app.present_view("logger_names", view.full_screen());
     }
 }

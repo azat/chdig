@@ -1,7 +1,7 @@
 use crate::{
     interpreter::{ContextArc, options::ChDigViews},
     tui::{
-        App, DummyView, LinearLayout, Nameable, Navigation, Resizable, TextView, ViewProvider,
+        App, DummyView, LinearLayout, Navigation, Resizable, TextView, ViewProvider,
         views::text_log_view::TextLogView,
     },
 };
@@ -20,7 +20,7 @@ impl ViewProvider for ServerLogsViewProvider {
 
     fn show(&self, app: &mut App, context: ContextArc, instance: Option<&str>) {
         let name = instance.unwrap_or("server_logs");
-        if app.focus_name(name) {
+        if app.workspace().focus_slot(name) {
             return;
         }
 
@@ -56,7 +56,6 @@ impl ViewProvider for ServerLogsViewProvider {
                             limit,
                         },
                     )
-                    .with_name(name)
                     .full_screen(),
                 ),
         );

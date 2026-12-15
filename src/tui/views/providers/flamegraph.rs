@@ -1,6 +1,6 @@
 use crate::{
     interpreter::{ContextArc, WorkerEvent, clickhouse::TraceType, options::ChDigViews},
-    tui::{self, App, Component, Nameable, Navigation, TextView, ViewProvider},
+    tui::{self, App, Component, Navigation, TextView, ViewProvider},
 };
 use ratatui::layout::{Rect, Size};
 
@@ -108,11 +108,11 @@ impl ViewProvider for &'static FlamegraphViewProvider {
 
     fn show(&self, app: &mut App, context: ContextArc, instance: Option<&str>) {
         let slot = instance.unwrap_or_else(|| self.view.config_name());
-        if app.focus_name(slot) {
+        if app.workspace().focus_slot(slot) {
             return;
         }
 
-        app.present_view(slot, FlamegraphStub::new(self.menu_name).with_name(slot));
+        app.present_view(slot, FlamegraphStub::new(self.menu_name));
 
         let mut ctx = context.lock().unwrap();
         let event = match &self.source {

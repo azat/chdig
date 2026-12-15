@@ -30,7 +30,7 @@ use crate::common::RelativeDateTime;
 use crate::interpreter::ContextArc;
 use crate::tui::views::sql_query_view::{Row as QueryResultRow, SQLQueryView};
 use crate::tui::views::text_log_view::TextLogView;
-use crate::tui::{App, Dialog, Nameable, NamedView, Navigation, Resizable, SizeConstraint};
+use crate::tui::{App, Dialog, Navigation, Resizable, SizeConstraint};
 use chrono::{DateTime, Local};
 use std::collections::HashMap;
 
@@ -338,7 +338,7 @@ pub fn present_query_table_configured<F>(
 ) where
     F: Fn(&mut App, Vec<&'static str>, QueryResultRow) + Send + Sync + 'static,
 {
-    if presentation == Presentation::FullScreen && app.focus_name(&spec.view_name) {
+    if presentation == Presentation::FullScreen && app.workspace().focus_slot(&spec.view_name) {
         return;
     }
 
@@ -358,14 +358,18 @@ pub fn present_query_table_configured<F>(
 
     match presentation {
         Presentation::FullScreen => {
-            let view = view.with_name(spec.view_name.clone()).full_screen();
+            let keys = view.listen(|view, state: crate::tui::State<Vec<String>>| {
+                state.set(view.map_keys("_profile_events"));
+                crate::tui::EventResult::consumed()
+            });
+            let view = view.full_screen();
             app.present_view(&spec.view_name, view);
+            app.workspace().attach_keys(keys);
         }
         Presentation::Dialog => {
             app.add_layer(
                 Dialog::around(
-                    view.with_name(spec.view_name)
-                        .resized(SizeConstraint::AtLeast(140), SizeConstraint::AtLeast(30)),
+                    view.resized(SizeConstraint::AtLeast(140), SizeConstraint::AtLeast(30)),
                 )
                 .title(spec.dialog_title),
             );
@@ -455,23 +459,20 @@ pub fn query_result_show_logs_for_row(
         .map(|p| strfmt::strfmt(p, &map).unwrap())
         .collect::<Vec<_>>();
 
-    let log_view = NamedView::new(
+    let log_view = TextLogView::new(
         view_name,
-        TextLogView::new(
-            view_name,
-            context,
-            crate::interpreter::TextLogArguments {
-                query_ids_subquery: None,
-                query_ids: None,
-                logger_names: Some(logger_names),
-                hostname: None,
-                message_filter: None,
-                max_level: None,
-                limit: None,
-                start: DateTime::<Local>::from(view_options.start),
-                end: view_options.end,
-            },
-        ),
+        context,
+        crate::interpreter::TextLogArguments {
+            query_ids_subquery: None,
+            query_ids: None,
+            logger_names: Some(logger_names),
+            hostname: None,
+            message_filter: None,
+            max_level: None,
+            limit: None,
+            start: DateTime::<Local>::from(view_options.start),
+            end: view_options.end,
+        },
     );
 
     app.present_logs(view_name, "Logs:", log_view);
@@ -540,7 +541,7 @@ pub fn render_from_clickhouse_query<F, T>(
 {
     let table_alias = params.table[0];
 
-    if app.focus_name(table_alias) {
+    if app.workspace().focus_slot(table_alias) {
         return;
     }
 
@@ -618,7 +619,7 @@ pub fn render_from_clickhouse_query<F, T>(
         view.get_inner_mut().set_on_submit(on_submit);
     }
     view.get_inner_mut().set_title(table_alias);
-    let view = view.with_name(table_alias).full_screen();
+    let view = view.full_screen();
 
     app.present_view(table_alias, view);
 }

@@ -2,7 +2,7 @@ use crate::{
     common::RelativeDateTime,
     interpreter::{ContextArc, options::ChDigViews},
     tui::{
-        App, Dialog, DummyView, LinearLayout, NamedView, Resizable, TextView, ViewProvider,
+        App, Dialog, DummyView, LinearLayout, Resizable, TextView, ViewProvider,
         views::sql_query_view::Row as QueryResultRow, views::text_log_view::TextLogView,
     },
 };
@@ -42,26 +42,22 @@ impl ViewProvider for BackupsViewProvider {
                     LinearLayout::vertical()
                         .child(TextView::new("Logs:").center())
                         .child(DummyView.fixed_height(1))
-                        .child(NamedView::new(
+                        .child(TextLogView::new(
                             "backups_logs",
-                            TextLogView::new(
-                                "backups_logs",
-                                context,
-                                crate::interpreter::TextLogArguments {
-                                    query_ids_subquery: None,
-                                    query_ids: Some(vec![map["_query_id"].to_string()]),
-                                    logger_names: None,
-                                    hostname: None,
-                                    message_filter: None,
-                                    max_level: None,
-                                    limit: None,
-                                    start: map["start_time"].as_datetime().unwrap(),
-                                    end: RelativeDateTime::from(map["end_time"].as_datetime()),
-                                },
-                            ),
+                            context,
+                            crate::interpreter::TextLogArguments {
+                                query_ids_subquery: None,
+                                query_ids: Some(vec![map["_query_id"].to_string()]),
+                                logger_names: None,
+                                hostname: None,
+                                message_filter: None,
+                                max_level: None,
+                                limit: None,
+                                start: map["start_time"].as_datetime().unwrap(),
+                                end: RelativeDateTime::from(map["end_time"].as_datetime()),
+                            },
                         )),
                 ));
-                app.focus_name("backups_logs");
             };
 
         // TODO:

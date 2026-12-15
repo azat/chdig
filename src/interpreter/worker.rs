@@ -20,12 +20,10 @@ use clickhouse_rs::Block;
 use clickhouse_rs::errors::Error as ClickHouseError;
 use clickhouse_rs::types::Progress;
 
-use crate::tui::views::query_view::QueryView;
-use crate::tui::views::summary_view::SummaryView;
 use crate::tui::views::text_log_view::TextLogView;
 use crate::tui::{
-    App, Dialog, DummyView, Event as UiEvent, LinearLayout, NamedView, Navigation, OnEventView,
-    Resizable, Scrollable, TextView, UiSink,
+    App, Dialog, DummyView, Event as UiEvent, LinearLayout, Navigation, OnEventView, Resizable,
+    Scrollable, TextView, UiSink,
 };
 use futures::channel::mpsc;
 use futures::future::{AbortHandle, Abortable, Aborted, LocalBoxFuture};
@@ -125,7 +123,7 @@ pub enum Event {
     // [view_name, filter, limit]
     ProcessList(BlockTarget, QueriesFilter, u64),
     /// Refresh of the profile events popup: (query_id)
-    QueryProfileEvents(String),
+    QueryProfileEvents(String, crate::tui::ViewHandle<(String, Vec<Query>)>),
     // [view_name, filter, start, end, limit]
     SlowQueryLog(
         BlockTarget,
@@ -1321,16 +1319,14 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 .await?;
             (target.deliver)(block);
         }
-        Event::QueryProfileEvents(query_id) => {
+        Event::QueryProfileEvents(query_id, target) => {
             let block = clickhouse.get_process(&query_id).await?;
             let rows = (0..block.row_count())
                 .map(|i| Query::from_clickhouse_block(&block, i, true))
                 .collect::<Result<Vec<_>>>()?;
             cb_sink
                 .send(Box::new(move |app: &mut App| {
-                    app.call_on_name("process", |view: &mut OnEventView<QueryView>| {
-                        view.get_inner_mut().update(&query_id, rows);
-                    });
+                    target.send(app, (query_id, rows));
                 }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
         }
@@ -1724,9 +1720,9 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                     };
                     cb_sink
                         .send(Box::new(move |app: &mut App| {
-                            app.call_on_name("summary", move |view: &mut SummaryView| {
+                            if let Some(view) = &mut app.workspace().summary {
                                 view.update(summary, hosts);
-                            });
+                            }
                         }))
                         .map_err(|_| anyhow!("Cannot send message to UI"))?;
                 }
@@ -1802,26 +1798,22 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                         LinearLayout::vertical()
                             .child(TextView::new(title).center())
                             .child(DummyView.fixed_height(1))
-                            .child(NamedView::new(
+                            .child(TextLogView::new(
                                 "background_schedule_pool_logs",
-                                TextLogView::new(
-                                    "background_schedule_pool_logs",
-                                    context,
-                                    TextLogArguments {
-                                        query_ids_subquery: None,
-                                        query_ids: Some(query_ids),
-                                        logger_names: None,
-                                        hostname: None,
-                                        message_filter: None,
-                                        max_level: None,
-                                        limit: None,
-                                        start: start.into(),
-                                        end,
-                                    },
-                                ),
+                                context,
+                                TextLogArguments {
+                                    query_ids_subquery: None,
+                                    query_ids: Some(query_ids),
+                                    logger_names: None,
+                                    hostname: None,
+                                    message_filter: None,
+                                    max_level: None,
+                                    limit: None,
+                                    start: start.into(),
+                                    end,
+                                },
                             )),
                     ));
-                    app.focus_name("background_schedule_pool_logs");
                 }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
         }

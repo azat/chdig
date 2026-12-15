@@ -2,7 +2,7 @@ use super::{Presentation, QueryTableSpec, TableFilterParams};
 use crate::{
     interpreter::{ContextArc, options::ChDigViews},
     tui::{
-        App, Dialog, DummyView, LinearLayout, NamedView, Resizable, TextView, ViewProvider,
+        App, Dialog, DummyView, LinearLayout, Resizable, TextView, ViewProvider,
         views::sql_query_view::Row as QueryResultRow, views::text_log_view::TextLogView,
     },
 };
@@ -86,30 +86,26 @@ fn merges_logs_callback(app: &mut App, columns: Vec<&'static str>, row: QueryRes
         LinearLayout::vertical()
             .child(TextView::new("Logs:").center())
             .child(DummyView.fixed_height(1))
-            .child(NamedView::new(
+            .child(TextLogView::new(
                 "merge_logs",
-                TextLogView::new(
-                    "merge_logs",
-                    context,
-                    crate::interpreter::TextLogArguments {
-                        query_ids_subquery: None,
-                        query_ids: Some(vec![format!(
-                            "{}::{}",
-                            map["_table_uuid"].to_string(),
-                            map["part"].to_string()
-                        )]),
-                        logger_names: None,
-                        hostname: None,
-                        message_filter: None,
-                        max_level: None,
-                        limit: None,
-                        start: map["_create_time"].as_datetime().unwrap(),
-                        end: view_options.end,
-                    },
-                ),
+                context,
+                crate::interpreter::TextLogArguments {
+                    query_ids_subquery: None,
+                    query_ids: Some(vec![format!(
+                        "{}::{}",
+                        map["_table_uuid"].to_string(),
+                        map["part"].to_string()
+                    )]),
+                    logger_names: None,
+                    hostname: None,
+                    message_filter: None,
+                    max_level: None,
+                    limit: None,
+                    start: map["_create_time"].as_datetime().unwrap(),
+                    end: view_options.end,
+                },
             )),
     ));
-    app.focus_name("merge_logs");
 }
 
 pub fn show_merges(

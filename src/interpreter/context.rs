@@ -29,7 +29,6 @@ pub struct Context {
 
     pub global_actions: Vec<crate::tui::actions::GlobalAction>,
     pub views_menu_actions: Vec<crate::tui::actions::GlobalAction>,
-    pub view_actions: Vec<crate::tui::actions::ViewAction>,
 
     pub view_registry: crate::tui::ViewRegistry,
 
@@ -83,7 +82,6 @@ impl Context {
             ui_sink,
             global_actions: Vec::new(),
             views_menu_actions: Vec::new(),
-            view_actions: Vec::new(),
             view_registry: crate::tui::ViewRegistry::new(),
             search_history: crate::tui::views::search_history::SearchHistory::new(),
             selected_host: None,
@@ -371,64 +369,6 @@ impl Context {
                 provider.show(app, context.clone(), Some(&name));
             });
         }
-    }
-
-    pub fn add_view_action<F, E, V>(
-        &mut self,
-        view: &mut crate::tui::OnEventView<V>,
-        owner: Arc<str>,
-        text: impl Into<Arc<str>>,
-        event: E,
-        cb: F,
-    ) where
-        F: Fn(&mut dyn crate::tui::Component) -> Result<Option<crate::tui::EventResult>>
-            + Send
-            + Sync
-            + 'static,
-        E: Into<crate::tui::Event>,
-        V: crate::tui::Component,
-    {
-        let event = event.into();
-        view.set_on_event_inner(event.clone(), move |sub_view, _event| match cb(sub_view) {
-            Err(err) => {
-                let err = err.to_string();
-                Some(crate::tui::EventResult::with_cb_once(
-                    move |app: &mut crate::tui::App| {
-                        app.add_layer(crate::tui::Dialog::info(err));
-                    },
-                ))
-            }
-            Ok(result) => result,
-        });
-        self.view_actions.push(crate::tui::actions::ViewAction {
-            owner,
-            description: crate::tui::actions::ActionDescription {
-                text: text.into(),
-                event,
-            },
-        });
-    }
-
-    pub fn add_view_action_without_shortcut<F, V>(
-        &mut self,
-        view: &mut crate::tui::OnEventView<V>,
-        owner: Arc<str>,
-        text: impl Into<Arc<str>>,
-        cb: F,
-    ) where
-        F: Fn(&mut dyn crate::tui::Component) -> Result<Option<crate::tui::EventResult>>
-            + Send
-            + Sync
-            + 'static,
-        V: crate::tui::Component,
-    {
-        self.add_view_action(
-            view,
-            owner,
-            text,
-            crate::tui::actions::synthetic_event(),
-            cb,
-        );
     }
 
     pub fn get_or_start_perfetto_server(&mut self) -> Arc<PerfettoServer> {

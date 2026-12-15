@@ -1,8 +1,7 @@
 use crate::{
     interpreter::{ClickHouseAvailableQuirks, ContextArc, options::ChDigViews},
     tui::{
-        App, Dialog, Nameable, Navigation, OnEventView, Resizable, Scrollable, TextView,
-        ViewProvider,
+        App, Dialog, Navigation, OnEventView, Resizable, Scrollable, TextView, ViewProvider,
         event::{Event, EventResult, Key},
         views::sql_query_view::{Row as QueryResultRow, SQLQueryView},
     },
@@ -22,7 +21,7 @@ impl ViewProvider for ZooKeeperViewProvider {
 
     fn show(&self, app: &mut App, context: ContextArc, _instance: Option<&str>) {
         // Keep the browsing position of an already opened browser
-        if app.focus_name(VIEW_NAME) {
+        if app.workspace().focus_slot(VIEW_NAME) {
             return;
         }
         show_zookeeper(app, context, DEFAULT_ZOOKEEPER, "/");
@@ -240,6 +239,11 @@ pub fn show_zookeeper(app: &mut App, context: ContextArc, zookeeper: &str, path:
     view.get_inner_mut().set_title(view_title);
     view.get_inner_mut().set_column_title("value_", "value");
 
+    let folder = current.clone();
+    let open = view.listen(move |view, path| {
+        navigate(view, &folder, path);
+        crate::tui::EventResult::consumed()
+    });
     let submit_current = current.clone();
     view.get_inner_mut().set_on_submit(
         move |app: &mut App, columns: Vec<&'static str>, row: QueryResultRow| {
@@ -254,10 +258,7 @@ pub fn show_zookeeper(app: &mut App, context: ContextArc, zookeeper: &str, path:
             };
             let path = child_path(&submit_current.lock().unwrap().path, &name);
             if children.parse::<i64>().unwrap_or(0) > 0 {
-                let current = submit_current.clone();
-                app.call_on_name(VIEW_NAME, |view: &mut OnEventView<SQLQueryView>| {
-                    navigate(view.get_inner_mut(), &current, path);
-                });
+                open.send(app, path);
             } else {
                 show_node(app, &path, &columns, &row);
             }
@@ -270,7 +271,7 @@ pub fn show_zookeeper(app: &mut App, context: ContextArc, zookeeper: &str, path:
     });
     view.set_on_event_inner(Event::Char('u'), move |view, _| go_up(view, &current));
 
-    app.present_view(VIEW_NAME, view.with_name(VIEW_NAME).full_screen());
+    app.present_view(VIEW_NAME, view.full_screen());
 }
 
 #[cfg(test)]

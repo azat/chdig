@@ -35,9 +35,7 @@ struct FocusedView {
 fn focused_view(app: &mut App, context: &ContextArc) -> Option<FocusedView> {
     // The pane's slot name identifies the view: a widget name (builtin views,
     // including same-named `views:` settings entries) or a named instance.
-    let name = app
-        .call_on_name("panes", |mux: &mut Mux| mux.focused_view_name())
-        .flatten()?;
+    let name = app.workspace().focused_slot()?.to_owned();
     let ctx = context.lock().unwrap();
     if let Some(view_type) = ctx.view_registry.view_type_by_view_name(&name) {
         return Some(FocusedView {
@@ -284,15 +282,17 @@ fn extra_column_candidates(
     source: ColumnSource,
 ) -> Vec<String> {
     match source {
-        ColumnSource::PartLog => app
-            .call_on_name(
-                ChDigViews::PartLog.config_name(),
-                |v: &mut OnEventView<SQLQueryView>| v.get_inner_mut().map_keys("_profile_events"),
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .map(|name| format!("{}{}", PROFILE_EVENTS_PREFIX, name))
-            .collect(),
+        ColumnSource::PartLog => {
+            let result = crate::tui::State::default();
+            if let Some(handle) = app.workspace().keys(ChDigViews::PartLog.config_name()) {
+                handle.send(app, result.clone());
+            }
+            result
+                .get()
+                .into_iter()
+                .map(|name| format!("{}{}", PROFILE_EVENTS_PREFIX, name))
+                .collect()
+        }
         ColumnSource::Queries(view_name) => queries_column_candidates(app, view_name, context),
     }
 }
@@ -320,9 +320,10 @@ fn queries_column_candidates(
         );
     }
     for view_name in view_names {
-        let candidates = app.call_on_name(&view_name, |v: &mut OnEventView<QueriesView>| {
-            v.get_inner_mut().column_candidates()
-        });
+        let candidates = app
+            .workspace()
+            .queries(&view_name)
+            .map(|view| view.columns(app));
         if let Some(candidates) = candidates
             && !candidates.is_empty()
         {
@@ -692,14 +693,15 @@ fn apply_settings(app: &mut App, context: &ContextArc) {
 
         ctx.trigger_view_refresh();
     }
-    app.call_on_name("summary", |view: &mut SummaryView| {
-        view.set_per_host(summary_per_host)
-    });
+    if let Some(view) = &mut app.workspace().summary {
+        view.set_per_host(summary_per_host);
+    }
     for (view_name, filter) in changed_filters {
-        let shown = app.call_on_name(&view_name, |v: &mut OnEventView<QueriesView>| {
-            v.get_inner_mut().set_filter(&filter)
-        });
-        if shown.is_none() {
+        let shown = app
+            .workspace()
+            .queries(&view_name)
+            .is_some_and(|view| view.set_filter(app, &filter));
+        if !shown {
             *context
                 .lock()
                 .unwrap()

@@ -3,7 +3,7 @@
 
 use crate::interpreter::{BackgroundRunner, ContextArc, EventOwner, Query, WorkerEvent};
 use crate::tui::app::App;
-use crate::tui::component::{Canvas, Component, Nameable, NamedView, OnEventView};
+use crate::tui::component::{Canvas, Component, OnEventView};
 use crate::tui::event::{Event, EventResult};
 use crate::tui::style::{Color, StyledString};
 use crate::tui::views::table_view::{TableView, TableViewItem};
@@ -178,6 +178,7 @@ impl TableViewItem<QueryDetailsColumn> for QueryProcessDetails {
 }
 
 pub struct QueryView {
+    updates: crate::tui::Inbox<(String, Vec<Query>)>,
     table: TableView<QueryProcessDetails, QueryDetailsColumn>,
     all_items: Vec<QueryProcessDetails>,
     filter: Arc<Mutex<String>>,
@@ -336,21 +337,21 @@ impl QueryView {
         self.table.set_items_stable(filtered_items);
     }
 
-    pub fn new(
-        query: Query,
-        view_name: &'static str,
-        context: &ContextArc,
-    ) -> NamedView<OnEventView<Self>> {
-        Self::new_internal(vec![query], view_name, Some(context))
+    pub fn new(query: Query, context: &ContextArc) -> OnEventView<Self> {
+        Self::new_internal(vec![query], Some(context))
     }
 
-    pub fn new_diff(queries: Vec<Query>, view_name: &'static str) -> NamedView<OnEventView<Self>> {
-        Self::new_internal(queries, view_name, None)
+    pub fn new_diff(queries: Vec<Query>) -> OnEventView<Self> {
+        Self::new_internal(queries, None)
     }
 
     /// Periodic refresh of `query` (the first run is skipped: the caller's
     /// snapshot is fresh).
-    fn start_live(query: &Query, context: &ContextArc) -> (BackgroundRunner, Arc<EventOwner>) {
+    fn start_live(
+        query: &Query,
+        context: &ContextArc,
+        target: crate::tui::ViewHandle<(String, Vec<Query>)>,
+    ) -> (BackgroundRunner, Arc<EventOwner>) {
         let (delay, cv, generation, owner) = {
             let ctx = context.lock().unwrap();
             (
@@ -372,17 +373,13 @@ impl QueryView {
             cb_context.lock().unwrap().worker.send_owned(
                 &cb_owner,
                 force,
-                WorkerEvent::QueryProfileEvents(query_id.clone()),
+                WorkerEvent::QueryProfileEvents(query_id.clone(), target.clone()),
             );
         });
         (runner, owner)
     }
 
-    fn new_internal(
-        queries: Vec<Query>,
-        view_name: &'static str,
-        context: Option<&ContextArc>,
-    ) -> NamedView<OnEventView<Self>> {
+    fn new_internal(queries: Vec<Query>, context: Option<&ContextArc>) -> OnEventView<Self> {
         let mut table = TableView::<QueryProcessDetails, QueryDetailsColumn>::new();
         table.add_column(QueryDetailsColumn::Name, "Name", |c| c.width_min(20));
 
@@ -417,11 +414,15 @@ impl QueryView {
 
         let filter = Arc::new(Mutex::new(String::new()));
 
+        let updates = crate::tui::Inbox::default();
         let (tracked, live) = match (queries.as_slice(), context) {
             ([query], Some(context)) => {
                 table.set_title(title_for(query, !query.running));
                 if query.running {
-                    (Some(query.clone()), Some(Self::start_live(query, context)))
+                    (
+                        Some(query.clone()),
+                        Some(Self::start_live(query, context, updates.handle())),
+                    )
                 } else {
                     (None, None)
                 }
@@ -431,6 +432,7 @@ impl QueryView {
         let sum_subqueries = context.is_some_and(|c| !c.lock().unwrap().options.view.no_subqueries);
 
         let view = QueryView {
+            updates,
             table,
             all_items: items,
             filter: filter.clone(),
@@ -439,24 +441,28 @@ impl QueryView {
             live,
         };
 
-        let event_view = OnEventView::new(view).on_event('/', move |app: &mut App| {
-            let filter_cb = move |app: &mut App, text: &str| {
-                app.call_on_name(view_name, |event_view: &mut OnEventView<QueryView>| {
-                    let query_view = event_view.get_inner_mut();
-                    *query_view.filter.lock().unwrap() = text.to_string();
-                    query_view.apply_filter();
-                });
-                app.pop_layer();
-            };
-
-            crate::tui::show_bottom_prompt(app, "/", filter_cb);
+        let mut view = OnEventView::new(view);
+        let target = view.listen(|view, text: String| {
+            *view.filter.lock().unwrap() = text;
+            view.apply_filter();
+            EventResult::consumed()
         });
-
-        return event_view.with_name(view_name);
+        view.on_event('/', move |app| {
+            let target = target.clone();
+            crate::tui::show_bottom_prompt(app, "/", move |app, text| {
+                app.pop_layer();
+                target.send(app, text.to_owned());
+            });
+        })
     }
 }
 
 impl Component for QueryView {
+    fn receive(&mut self) -> Option<EventResult> {
+        let (id, rows) = self.updates.take()?;
+        self.update(&id, rows);
+        Some(EventResult::consumed())
+    }
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, focused: bool) {
         self.table.draw(canvas, area, focused);
     }
