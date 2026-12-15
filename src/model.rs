@@ -2,6 +2,13 @@
 //! model itself moves between the mailbox (idle) and a pool job (running).
 //! Producers never take a lock held during computation. Only the view owns a
 //! handle; worker requests carry weak senders, never references to widgets.
+//!
+//! A view creates a model via `UiSink::model`, passes `handle.sender()` to its
+//! data source and sends settings directly via `handle.send`. In `Component::sync`
+//! it takes the latest complete snapshot, preserving its own focus and scroll.
+//! The UI may keep drawing the previous snapshot throughout a model turn.
+//! Large immutable buffers belong behind `Arc`s inside the snapshot; sharing
+//! the entire model would make a key press contend with a scan or sort.
 
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -58,6 +65,8 @@ pub trait ModelMessage: Send + 'static {
 
 /// `update` commits a mutation. `snapshot` derives the presentation and may
 /// be skipped between mutations. Never depend on a view reading every result.
+/// Decode fallible input into temporary storage before replacing model state:
+/// a failed update is reported to the user and the model continues running.
 pub trait Model: Send + 'static {
     type Message: ModelMessage;
     type Snapshot: Send + 'static;
@@ -154,6 +163,8 @@ impl<M: Model> ModelHandle<M> {
     pub fn send(&self, message: M::Message) {
         self.sender().send(message);
     }
+    /// The mailbox contains at most one unpublished snapshot. Ownership is
+    /// transferred here, so installing even a large index requires no clone.
     pub fn take_changed(&self) -> Option<M::Snapshot> {
         self.0.mailbox.lock().unwrap().latest.take()
     }
@@ -265,14 +276,21 @@ impl<M: Model> Shared<M> {
             }
             if force || self.mailbox.lock().unwrap().queue.is_empty() {
                 let result = model.snapshot(&ctx);
+                // Check the revision under the enqueue lock: a setting may
+                // have changed after the model's final cancellation check.
+                let mut mailbox = self.mailbox.lock().unwrap();
                 if !ctx.cancelled() {
                     match result {
                         Ok(snapshot) => {
-                            let retired = self.mailbox.lock().unwrap().latest.replace(snapshot);
+                            let retired = mailbox.latest.replace(snapshot);
+                            drop(mailbox);
                             drop(retired);
                             (self.notify)(Ok(()));
                         }
-                        Err(e) => (self.notify)(Err(e)),
+                        Err(e) => {
+                            drop(mailbox);
+                            (self.notify)(Err(e));
+                        }
                     }
                     last = Instant::now();
                     changed = false;
@@ -363,6 +381,53 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn superseded_snapshot_does_not_discard_committed_mutations() {
+        struct Scan {
+            state: Vec<i32>,
+            started: Sender<()>,
+            resume: Receiver<()>,
+        }
+        impl Model for Scan {
+            type Message = Input;
+            type Snapshot = Vec<i32>;
+            fn update(&mut self, msg: Input, _: &ModelContext<'_>) -> Result<()> {
+                if let Input::Set(n) = msg {
+                    self.state.push(n);
+                }
+                Ok(())
+            }
+            fn snapshot(&mut self, ctx: &ModelContext<'_>) -> Result<Vec<i32>> {
+                if self.state.len() == 1 {
+                    self.started.send(())?;
+                    self.resume.recv()?;
+                    ctx.check()?;
+                }
+                Ok(self.state.clone())
+            }
+        }
+        let (started, entered) = bounded(1);
+        let (resume, wait) = bounded(1);
+        let (notify, ready) = unbounded();
+        let model = ModelHandle::new(
+            Scan {
+                state: vec![],
+                started,
+                resume: wait,
+            },
+            move |r| {
+                let _ = notify.send(r);
+            },
+        );
+        model.send(Input::Set(1));
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(model.take_changed().is_none());
+        model.send(Input::Set(2));
+        resume.send(()).unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(model.take_changed(), Some(vec![1, 2]));
     }
 
     #[test]

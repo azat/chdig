@@ -444,6 +444,13 @@ impl SQLQueryView {
 
 impl SQLQueryModel {
     fn decode(&mut self, block: Columns, ctx: &ModelContext<'_>) -> Result<()> {
+        // Empty results may carry no schema. They still replace the previous
+        // rows, including any completion candidates derived from those rows.
+        if block.row_count() == 0 {
+            self.all_items = Arc::default();
+            self.map_keys = Arc::default();
+            return Ok(());
+        }
         let mut items = Vec::with_capacity(block.row_count());
         let mut keys = HashMap::<_, std::collections::BTreeSet<String>>::new();
         let columns = self
@@ -977,6 +984,12 @@ impl SQLQueryView {
         });
 
         return Ok(event_view);
+    }
+}
+
+impl Drop for SQLQueryView {
+    fn drop(&mut self) {
+        self.table.retire_rows();
     }
 }
 

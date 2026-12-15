@@ -476,9 +476,11 @@ impl App {
         // records (no self-pipe there); beyond that the tick just caps how
         // long a missed-wakeup bug could freeze the UI, so an idle chdig
         // draws nothing.
-        const TICK_MS: i32 = 1000;
-        const CONSOLE_TICKS: u32 = 1;
-        const BACKSTOP_TICKS: u32 = 30;
+        // Without a self-pipe, the input poll is the only wakeup for new
+        // snapshots. Keep the heartbeat intervals independent of its period.
+        const TICK_MS: i32 = if cfg!(unix) { 1000 } else { 25 };
+        const CONSOLE_TICKS: u32 = 1000 / TICK_MS as u32;
+        const BACKSTOP_TICKS: u32 = 30 * CONSOLE_TICKS;
         let tty = TtyFd::open();
         #[cfg(unix)]
         let winch = WinchPipe::new();

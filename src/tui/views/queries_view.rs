@@ -2221,6 +2221,9 @@ impl Drop for QueriesView {
             .unwrap()
             .view_actions
             .retain(|a| a.owner != self.view_name);
+        self.table.retire_rows();
+        let items = std::mem::take(&mut self.items);
+        crate::model::background(move || drop(items));
     }
 }
 

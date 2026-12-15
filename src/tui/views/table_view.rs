@@ -421,6 +421,16 @@ where
         &self.items
     }
 
+    /// Move the view's last reference to the pool on close as well as on
+    /// refresh. A newer result may already have replaced the model's copy.
+    pub(crate) fn retire_rows(&mut self)
+    where
+        T: Send + Sync + 'static,
+    {
+        let rows = std::mem::take(&mut self.items);
+        crate::model::background(move || drop(rows));
+    }
+
     pub(crate) fn set_snapshot(&mut self, snapshot: TableSnapshot<T, H>)
     where
         T: TableRow + Send + Sync + 'static,

@@ -1530,6 +1530,13 @@ impl LogViewBase {
     }
 }
 
+impl Drop for LogViewBase {
+    fn drop(&mut self) {
+        let content = std::mem::take(&mut self.content);
+        crate::model::background(move || drop(content));
+    }
+}
+
 impl Component for LogViewBase {
     fn sync(&mut self) -> bool {
         let Some(LogSnapshot {
@@ -1669,6 +1676,7 @@ impl Component for LogViewBase {
             _ => return EventResult::Ignored,
         }
         self.scroll.strategy = ScrollStrategy::KeepRow;
+        self.search_id += 1;
         EventResult::consumed()
     }
 
@@ -2055,12 +2063,16 @@ impl LogView {
 
         fn scroll(v: &mut NamedView<LogViewBase>, e: &Event) -> Option<EventResult> {
             let base = v.get_mut();
+            // A manual movement supersedes a still-running search: never
+            // jump back to its match after the user has left the position.
+            base.search_id += 1;
             base.matched_row = None;
             return Some(base.scroll_on_event(e));
         }
 
         fn pin_to_tail(v: &mut NamedView<LogViewBase>) -> Option<EventResult> {
             let base = v.get_mut();
+            base.search_id += 1;
             base.matched_row = None;
             base.scroll.strategy = ScrollStrategy::StickToBottom;
             base.scroll.adjust();
