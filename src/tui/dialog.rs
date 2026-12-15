@@ -253,8 +253,8 @@ impl Component for Dialog {
         f(&mut self.content);
     }
 
-    fn focus_name(&mut self, name: &str) -> bool {
-        if self.content.focus_name(name) {
+    fn focus_target(&mut self, id: crate::tui::FocusId) -> bool {
+        if self.content.focus_target(id) {
             self.focus = Focus::Content;
             return true;
         }

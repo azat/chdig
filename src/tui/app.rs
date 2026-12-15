@@ -333,47 +333,6 @@ impl App {
         self.layers.len() + self.root.is_some() as usize
     }
 
-    /// Remove the topmost layer containing a view named `name`.
-    /// Returns false if no such layer exists.
-    pub fn remove_layer_by_name(&mut self, name: &str) -> bool {
-        for i in (0..self.layers.len()).rev() {
-            let mut found = false;
-            super::component::call_on_any(self.layers[i].view.0.as_mut(), name, &mut |_| {
-                found = true;
-            });
-            if found {
-                self.layers.remove(i);
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn call_on_name<V: Component, F, R>(&mut self, name: &str, cb: F) -> Option<R>
-    where
-        F: FnOnce(&mut V) -> R,
-    {
-        let mut cb = Some(cb);
-        let mut result = None;
-        {
-            let mut visit = |comp: &mut dyn Component| {
-                if let Some(v) = comp.downcast_mut::<V>()
-                    && let Some(cb) = cb.take()
-                {
-                    result = Some(cb(v));
-                }
-            };
-            for layer in self.layers.iter_mut().rev() {
-                super::component::call_on_any(layer.view.0.as_mut(), name, &mut visit);
-            }
-            if let Some(root) = &mut self.root {
-                super::component::call_on_any(root, name, &mut visit);
-            }
-        }
-        result
-    }
-
-    /// Move focus to the named view. Returns false when not found.
     /// Reloads the focused view (`r`), returning whether it had anything to
     /// reload. Follows the focus path from the topmost layer.
     pub fn refresh_focused(&mut self) -> bool {
@@ -383,29 +342,11 @@ impl App {
         }
     }
 
-    pub fn focus_name(&mut self, name: &str) -> bool {
-        for layer in self.layers.iter_mut().rev() {
-            if layer.view.focus_name(name) {
-                return true;
-            }
+    pub fn focus_target(&mut self, id: super::FocusId) -> bool {
+        if let Some(layer) = self.layers.last_mut() {
+            return layer.view.focus_target(id);
         }
-        if let Some(root) = &mut self.root {
-            return root.focus_name(name);
-        }
-        false
-    }
-
-    /// Read-only existence check; use focus_name() to also move focus.
-    pub fn has_view(&mut self, name: &str) -> bool {
-        let mut found = false;
-        let mut visit = |_: &mut dyn Component| found = true;
-        for layer in self.layers.iter_mut().rev() {
-            super::component::call_on_any(layer.view.0.as_mut(), name, &mut visit);
-        }
-        if let Some(root) = &mut self.root {
-            super::component::call_on_any(root, name, &mut visit);
-        }
-        found
+        self.root.as_mut().is_some_and(|root| root.focus_target(id))
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {

@@ -7,7 +7,7 @@ use crate::interpreter::{
 };
 use crate::tui::app::App;
 use crate::tui::checkbox::Checkbox;
-use crate::tui::component::{Component, DummyView, Nameable, OnEventView};
+use crate::tui::component::{Component, DummyView, FocusId, OnEventView};
 use crate::tui::dialog::Dialog;
 use crate::tui::edit::EditView;
 use crate::tui::event::Key;
@@ -20,11 +20,10 @@ use crate::tui::tabs::Tabs;
 use crate::tui::text::TextView;
 use crate::tui::views::providers::part_log;
 use crate::tui::views::queries_view::{
-    QueriesView, ordered_query_columns, query_column_by_id, query_column_by_name, query_column_id,
+    ordered_query_columns, query_column_by_id, query_column_by_name, query_column_id,
 };
-use crate::tui::views::sql_query_view::SQLQueryView;
-use crate::tui::views::summary_view::SummaryView;
-use crate::tui::{Mux, Navigation, show_bottom_prompt, submit_on_enter};
+
+use crate::tui::{Navigation, State, show_bottom_prompt, submit_on_enter};
 
 /// The focused pane's view (reopened after applying the settings).
 struct FocusedView {
@@ -113,9 +112,21 @@ where
         .map_err(|err| format!("Invalid {}: {}", what, err))
 }
 
-fn edit_content(app: &mut App, name: &str) -> String {
-    app.call_on_name(name, |v: &mut EditView| v.get_content())
-        .unwrap_or_default()
+/// The form is local to one settings dialog. Dynamic keys come from the
+/// configuration (including user-defined views), never the widget tree.
+#[derive(Default)]
+struct Form {
+    flags: std::collections::HashMap<String, State<bool>>,
+    edits: std::collections::HashMap<String, State<String>>,
+}
+
+impl Form {
+    fn text(&self, key: &str) -> String {
+        self.edits[key].get()
+    }
+    fn checked(&self, key: &str) -> bool {
+        self.flags[key].get()
+    }
 }
 
 /// A view with a tab under "Views": a builtin or a named instance.
@@ -171,21 +182,21 @@ fn view_prefix(key: &str) -> String {
 /// Reads a per-view settings editor (widgets named `{prefix}{field}`) over
 /// `settings` (only the fields it shows).
 fn read_view_settings(
-    app: &mut App,
+    form: &Form,
     prefix: &str,
     fields: &ViewFields,
     mut settings: ChDigViewSettings,
 ) -> Result<ChDigViewSettings, String> {
-    let content = |app: &mut App, field: &str| edit_content(app, &format!("{}{}", prefix, field));
+    let content = |field: &str| form.text(&format!("{}{}", prefix, field));
     if fields.filter {
-        let filter = content(app, "filter");
+        let filter = content("filter");
         settings.filter = (!filter.trim().is_empty()).then(|| filter.trim().to_string());
     }
     if fields.query_kind {
-        settings.query_kind = parse_list(&content(app, "query_kind"));
+        settings.query_kind = parse_list(&content("query_kind"));
     }
     if fields.columns {
-        let columns = ColumnEntry::split_list(&content(app, "columns"));
+        let columns = ColumnEntry::split_list(&content("columns"));
         if let Some(unknown) = columns.iter().find(|column| !part_log::is_column(column)) {
             return Err(format!(
                 "Unknown part_log column: {} (expected one of {} or ProfileEvents.<Name>)",
@@ -201,21 +212,19 @@ fn read_view_settings(
         };
     }
     if fields.interval {
-        settings.start = parse_optional::<crate::common::RelativeDateTime>(
-            &content(app, "start"),
-            "view start",
-        )?;
+        settings.start =
+            parse_optional::<crate::common::RelativeDateTime>(&content("start"), "view start")?;
         settings.end =
-            parse_optional::<crate::common::RelativeDateTime>(&content(app, "end"), "view end")?;
+            parse_optional::<crate::common::RelativeDateTime>(&content("end"), "view end")?;
     }
     if fields.limit {
-        settings.limit = parse_optional::<u64>(&content(app, "limit"), "view limit")?;
+        settings.limit = parse_optional::<u64>(&content("limit"), "view limit")?;
     }
     if fields.level {
-        settings.level = parse_optional::<LogLevel>(&content(app, "level"), "level")?;
+        settings.level = parse_optional::<LogLevel>(&content("level"), "level")?;
     }
     if fields.order_by {
-        let order_by = content(app, "order_by");
+        let order_by = content("order_by");
         let order_by = order_by.trim();
         settings.order_by = if order_by.is_empty() {
             None
@@ -231,7 +240,7 @@ fn read_view_settings(
 /// Reads a queries view's columns editor: the checkboxes (laid out in the
 /// `current` order, see the layout) plus the "add" field.
 fn read_queries_columns(
-    app: &mut App,
+    form: &Form,
     prefix: &str,
     current: &[String],
 ) -> Result<Vec<String>, String> {
@@ -240,11 +249,10 @@ fn read_queries_columns(
         let Some(label) = query_column_id(col) else {
             continue;
         };
-        let checked = app
-            .call_on_name(&format!("{}qcol_{}", prefix, label), |v: &mut Checkbox| {
-                v.is_checked()
-            })
-            .unwrap_or(true);
+        let checked = form
+            .flags
+            .get(&format!("{}qcol_{}", prefix, label))
+            .is_none_or(State::get);
         if checked {
             // The configured entry, so that the alias survives
             let entry = current
@@ -254,7 +262,7 @@ fn read_queries_columns(
             columns.push(entry.unwrap_or(label));
         }
     }
-    for entry in ColumnEntry::split_list(&edit_content(app, &format!("{}qcol_extra", prefix))) {
+    for entry in ColumnEntry::split_list(&form.text(&format!("{}qcol_extra", prefix))) {
         let id = ColumnEntry::parse(&entry).id;
         if query_column_by_id(id).is_none() {
             return Err(format!("Unknown column: {}", id));
@@ -336,10 +344,16 @@ fn queries_column_candidates(
 /// Tab in a columns field of the dialog: edits its content in the bottom
 /// prompt, completing the labels from the loaded rows of the focused view
 /// (`pe.`/`s.` stand for `ProfileEvents.`/`Settings.` while typing).
-fn complete_column_field(app: &mut App, context: &ContextArc, field: &str, source: ColumnSource) {
+fn complete_column_field(
+    app: &mut App,
+    context: &ContextArc,
+    field: State<String>,
+    focus: FocusId,
+    source: ColumnSource,
+) {
     const MAX_SUGGESTIONS: usize = 30;
     let candidates = Arc::new(extra_column_candidates(app, context, source));
-    let field = field.to_string();
+
     let suggest = Arc::new(
         move |_app: &mut App, text: &str, cursor: usize| -> Vec<String> {
             let token = token_under_cursor(text, cursor).to_ascii_lowercase();
@@ -358,166 +372,61 @@ fn complete_column_field(app: &mut App, context: &ContextArc, field: &str, sourc
                 .collect()
         },
     );
-    let initial = edit_content(app, &field);
+    let initial = field.get();
     let on_submit = move |app: &mut App, text: &str| {
         app.pop_layer();
-        let callback = app.call_on_name(&field, |v: &mut EditView| v.set_content(text.trim()));
-        if let Some(callback) = callback {
-            callback(app);
-        }
-        app.focus_name(&field);
+        field.set(text.trim().to_owned());
+        app.focus_target(focus);
     };
     show_bottom_prompt_with_suggestions(app, "columns: ", initial, |_, _| {}, suggest, on_submit);
 }
 
-fn apply_settings(app: &mut App, context: &ContextArc) {
-    let history = app
-        .call_on_name("set_history", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let internal_queries = app
-        .call_on_name("set_internal_queries", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let limit_str = app
-        .call_on_name("set_limit", |v: &mut EditView| {
-            v.get_content().trim().to_string()
-        })
-        .unwrap();
-    let logs_order_desc = app
-        .call_on_name("set_logs_order_desc", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let skip_unavailable_shards = app
-        .call_on_name("set_skip_unavailable_shards", |v: &mut Checkbox| {
-            v.is_checked()
-        })
-        .unwrap();
+fn apply_settings(app: &mut App, context: &ContextArc, form: &Form) {
+    let history = form.checked("set_history");
+    let internal_queries = form.checked("set_internal_queries");
+    let limit_str = form.text("set_limit").trim().to_owned();
+    let logs_order_desc = form.checked("set_logs_order_desc");
+    let skip_unavailable_shards = form.checked("set_skip_unavailable_shards");
 
-    let delay_str = app
-        .call_on_name("set_delay_interval", |v: &mut EditView| {
-            v.get_content().trim().to_string()
-        })
-        .unwrap();
-    let group_by = app
-        .call_on_name("set_group_by", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let no_subqueries = app
-        .call_on_name("set_no_subqueries", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let summary_per_host = app
-        .call_on_name("set_summary_per_host", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let wrap = app
-        .call_on_name("set_wrap", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let align_log_columns = app
-        .call_on_name("set_align_log_columns", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let logs_in_dialog = app
-        .call_on_name("set_logs_in_dialog", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let flamelens_pane_str = app
-        .call_on_name("set_flamelens_pane", |v: &mut EditView| {
-            v.get_content().trim().to_string()
-        })
-        .unwrap();
-    let no_strip = app
-        .call_on_name("set_no_strip_hostname_suffix", |v: &mut Checkbox| {
-            v.is_checked()
-        })
-        .unwrap();
-    let no_color = app
-        .call_on_name("set_no_color", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let queries_limit_str = app
-        .call_on_name("set_queries_limit", |v: &mut EditView| {
-            v.get_content().trim().to_string()
-        })
-        .unwrap();
-    let start_str = app
-        .call_on_name("set_start", |v: &mut EditView| {
-            v.get_content().trim().to_string()
-        })
-        .unwrap();
-    let end_str = app
-        .call_on_name("set_end", |v: &mut EditView| {
-            v.get_content().trim().to_string()
-        })
-        .unwrap();
+    let delay_str = form.text("set_delay_interval").trim().to_owned();
+    let group_by = form.checked("set_group_by");
+    let no_subqueries = form.checked("set_no_subqueries");
+    let summary_per_host = form.checked("set_summary_per_host");
+    let wrap = form.checked("set_wrap");
+    let align_log_columns = form.checked("set_align_log_columns");
+    let logs_in_dialog = form.checked("set_logs_in_dialog");
+    let flamelens_pane_str = form.text("set_flamelens_pane").trim().to_owned();
+    let no_strip = form.checked("set_no_strip_hostname_suffix");
+    let no_color = form.checked("set_no_color");
+    let queries_limit_str = form.text("set_queries_limit").trim().to_owned();
+    let start_str = form.text("set_start").trim().to_owned();
+    let end_str = form.text("set_end").trim().to_owned();
 
-    let otel = app
-        .call_on_name("set_otel", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let trace_log = app
-        .call_on_name("set_trace_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let query_metric = app
-        .call_on_name("set_query_metric_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let part_log = app
-        .call_on_name("set_part_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let query_thread = app
-        .call_on_name("set_query_thread_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let text_log = app
-        .call_on_name("set_text_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let text_log_android = app
-        .call_on_name("set_text_log_android", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let per_server = app
-        .call_on_name("set_per_server", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let stack_traces_by_thread = app
-        .call_on_name("set_stack_traces_by_thread", |v: &mut Checkbox| {
-            v.is_checked()
-        })
-        .unwrap();
+    let otel = form.checked("set_otel");
+    let trace_log = form.checked("set_trace_log");
+    let query_metric = form.checked("set_query_metric_log");
+    let part_log = form.checked("set_part_log");
+    let query_thread = form.checked("set_query_thread_log");
+    let text_log = form.checked("set_text_log");
+    let text_log_android = form.checked("set_text_log_android");
+    let per_server = form.checked("set_per_server");
+    let stack_traces_by_thread = form.checked("set_stack_traces_by_thread");
 
-    let metric_log = app
-        .call_on_name("set_metric_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let async_metric_log = app
-        .call_on_name("set_async_metric_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let async_insert_log = app
-        .call_on_name("set_async_insert_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let error_log = app
-        .call_on_name("set_error_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let s3_queue_log = app
-        .call_on_name("set_s3_queue_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let azure_queue_log = app
-        .call_on_name("set_azure_queue_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let blob_storage_log = app
-        .call_on_name("set_blob_storage_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let bg_pool_log = app
-        .call_on_name("set_bg_pool_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let session_log = app
-        .call_on_name("set_session_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let zk_log = app
-        .call_on_name("set_zk_log", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
-    let compress = app
-        .call_on_name("set_compress", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
+    let metric_log = form.checked("set_metric_log");
+    let async_metric_log = form.checked("set_async_metric_log");
+    let async_insert_log = form.checked("set_async_insert_log");
+    let error_log = form.checked("set_error_log");
+    let s3_queue_log = form.checked("set_s3_queue_log");
+    let azure_queue_log = form.checked("set_azure_queue_log");
+    let blob_storage_log = form.checked("set_blob_storage_log");
+    let bg_pool_log = form.checked("set_bg_pool_log");
+    let session_log = form.checked("set_session_log");
+    let zk_log = form.checked("set_zk_log");
+    let compress = form.checked("set_compress");
 
-    let pastila_clickhouse_host = app
-        .call_on_name("set_pastila_clickhouse_host", |v: &mut EditView| {
-            v.get_content()
-        })
-        .unwrap();
-    let pastila_url = app
-        .call_on_name("set_pastila_url", |v: &mut EditView| v.get_content())
-        .unwrap();
-    let pastila_compression = app
-        .call_on_name("set_pastila_compression", |v: &mut Checkbox| v.is_checked())
-        .unwrap();
+    let pastila_clickhouse_host = form.text("set_pastila_clickhouse_host");
+    let pastila_url = form.text("set_pastila_url");
+    let pastila_compression = form.checked("set_pastila_compression");
 
     let limit: u64 = match limit_str.parse() {
         Ok(v) => v,
@@ -579,7 +488,7 @@ fn apply_settings(app: &mut App, context: &ContextArc) {
         let existing = existing_settings(&view.key);
         let fields = ViewFields::of(view.view_type);
         let prefix = view_prefix(&view.key);
-        let mut settings = match read_view_settings(app, &prefix, &fields, existing) {
+        let mut settings = match read_view_settings(form, &prefix, &fields, existing) {
             Ok(settings) => settings,
             Err(err) => {
                 app.add_layer(Dialog::info(format!("{}: {}", view.key, err)));
@@ -594,7 +503,7 @@ fn apply_settings(app: &mut App, context: &ContextArc) {
                     ctx.options.view.query_columns.clone(),
                 )
             };
-            let columns = match read_queries_columns(app, &prefix, &current) {
+            let columns = match read_queries_columns(form, &prefix, &current) {
                 Ok(columns) => columns,
                 Err(err) => {
                     app.add_layer(Dialog::info(format!("{}: {}", view.key, err)));
@@ -743,7 +652,7 @@ const TEXT_VALUE_MAX_WIDTH: u16 = 50;
 struct SearchTarget {
     label: String,
     section: usize,
-    focus_name: String,
+    focus: FocusId,
 }
 
 /// One tab of the dialog: side-by-side columns of sections (or a group
@@ -782,6 +691,7 @@ impl TabSpec {
 /// of sections. Every option registers a search target, so that `/` can
 /// focus it (switching the tabs as needed).
 struct SearchableLayout {
+    form: Form,
     tabs: Vec<TabSpec>,
     sections: Vec<String>,
     targets: Vec<SearchTarget>,
@@ -790,6 +700,7 @@ struct SearchableLayout {
 impl SearchableLayout {
     fn new() -> Self {
         Self {
+            form: Form::default(),
             tabs: Vec::new(),
             sections: Vec::new(),
             targets: Vec::new(),
@@ -835,12 +746,14 @@ impl SearchableLayout {
         (tabs, self.sections, self.targets)
     }
 
-    fn target(&mut self, label: &str, focus_name: &str) {
+    fn target(&mut self, label: &str) -> FocusId {
+        let focus = FocusId::new();
         self.targets.push(SearchTarget {
             label: label.to_string(),
             section: self.sections.len().saturating_sub(1),
-            focus_name: focus_name.to_string(),
+            focus,
         });
+        focus
     }
 
     fn section(&mut self, title: &str) {
@@ -872,7 +785,7 @@ impl SearchableLayout {
     }
 
     fn text(&mut self, label: &str, value: impl std::fmt::Display) {
-        let name = format!("settings_row_{}", self.targets.len());
+        let focus = self.target(label);
         // A read-only input scrolls long values (e.g. the connection URL)
         // within the cap instead of widening the column and pushing the other
         // columns off-screen (the scroll view offers unbounded width).
@@ -882,33 +795,36 @@ impl SearchableLayout {
                 EditView::new()
                     .content(value.to_string())
                     .readonly()
-                    .with_name(name.clone())
+                    .focusable(focus)
                     .max_width(TEXT_VALUE_MAX_WIDTH),
             );
         self.layout().add_child(row);
-        self.target(label, &name);
     }
 
     fn checkbox(&mut self, label: &str, name: &str, checked: bool) {
+        let focus = self.target(label);
+        let state = State::new(checked);
+        self.form.flags.insert(name.to_owned(), state.clone());
         let row = LinearLayout::horizontal()
             .child(DummyView.fixed_width(2))
-            .child(Checkbox::new().checked(checked).with_name(name))
+            .child(Checkbox::new().bind(state).focusable(focus))
             .child(TextView::new(format!(" {}", label)));
         self.layout().add_child(row);
-        self.target(label, name);
     }
 
     fn edit(&mut self, label: &str, name: &str, value: &str, width: u16) {
+        let focus = self.target(label);
+        let state = State::new(value.to_owned());
+        self.form.edits.insert(name.to_owned(), state.clone());
         let row = LinearLayout::horizontal()
             .child(TextView::new(format!("  {}: ", label)))
             .child(
                 EditView::new()
-                    .content(value)
-                    .with_name(name)
+                    .bind(state)
+                    .focusable(focus)
                     .fixed_width(width),
             );
         self.layout().add_child(row);
-        self.target(label, name);
     }
 
     /// An edit field of column labels: Tab opens the completing prompt.
@@ -921,16 +837,17 @@ impl SearchableLayout {
         context: ContextArc,
         source: ColumnSource,
     ) {
-        let field = name.to_string();
-        let edit = OnEventView::new(EditView::new().content(value).with_name(name))
+        let focus = self.target(label);
+        let field = State::new(value.to_owned());
+        self.form.edits.insert(name.to_owned(), field.clone());
+        let edit = OnEventView::new(EditView::new().bind(field.clone()).focusable(focus))
             .on_pre_event(Key::Tab, move |app| {
-                complete_column_field(app, &context, &field, source.clone())
+                complete_column_field(app, &context, field.clone(), focus, source.clone())
             });
         let row = LinearLayout::horizontal()
             .child(TextView::new(format!("  {} (Tab completes): ", label)))
             .child(edit.fixed_width(width));
         self.layout().add_child(row);
-        self.target(label, name);
     }
 
     /// The editor of one view's `views:` settings, widgets named
@@ -1080,12 +997,16 @@ fn apply_settings_search(app: &mut App, search: &SettingsSearch, query: &str) {
         matches[position]
     };
 
-    app.focus_name(&search.targets[next].focus_name);
+    app.focus_target(search.targets[next].focus);
 }
 
 pub fn show_settings_dialog(app: &mut App) {
-    if app.call_on_name("settings", |_: &mut Dialog| ()).is_some() {
-        app.pop_layer();
+    if app
+        .dialogs
+        .settings
+        .take()
+        .is_some_and(|id| app.close_layer(id))
+    {
         return;
     }
 
@@ -1361,6 +1282,8 @@ pub fn show_settings_dialog(app: &mut App) {
     layout.section("Perfetto (export):");
     layout.checkbox("compress", "set_compress", opts.perfetto.compress);
 
+    let form = Arc::new(std::mem::take(&mut layout.form));
+    let enter = form.clone();
     let (tabs, sections, targets) = layout.into_tabs();
     let search = Arc::new(SettingsSearch {
         sections,
@@ -1372,14 +1295,14 @@ pub fn show_settings_dialog(app: &mut App) {
     let context_for_enter = context;
 
     let content = submit_on_enter(tabs, move |app| {
-        apply_settings(app, &context_for_enter);
+        apply_settings(app, &context_for_enter, &enter);
     });
 
     let dialog = Dialog::new()
         .title("Settings")
         .content(content)
         .button("Apply", move |app| {
-            apply_settings(app, &context_for_apply);
+            apply_settings(app, &context_for_apply, &form);
         })
         .button("Cancel", |app| {
             app.pop_layer();
@@ -1387,12 +1310,12 @@ pub fn show_settings_dialog(app: &mut App) {
 
     // '/' opens a search prompt that focuses the matching option; EditViews
     // consume characters first, so typing '/' inside one still works.
-    let dialog = OnEventView::new(dialog.with_name("settings")).on_event('/', move |app| {
+    let dialog = OnEventView::new(dialog).on_event('/', move |app| {
         let search = search.clone();
         show_bottom_prompt(app, "/", move |app, text| {
             app.pop_layer();
             apply_settings_search(app, &search, text);
         });
     });
-    app.add_layer(dialog);
+    app.dialogs.settings = Some(app.open_layer(dialog));
 }

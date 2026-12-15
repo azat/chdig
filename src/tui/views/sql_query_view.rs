@@ -1026,10 +1026,6 @@ impl Component for SQLQueryView {
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(&mut self.table);
     }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.table.focus_name(name)
-    }
 }
 
 fn parse_columns(columns: &[&'static str]) -> Vec<&'static str> {

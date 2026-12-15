@@ -769,30 +769,18 @@ impl Component for Mux {
         }
     }
 
-    fn focus_name(&mut self, name: &str) -> bool {
-        let mut found = None;
-        if let Some(root) = &mut self.root {
-            fn search(node: &mut Node, name: &str, found: &mut Option<Id>) {
-                match node {
-                    Node::Leaf { id, view } => {
-                        if found.is_none() && view.focus_name(name) {
-                            *found = Some(*id);
-                        }
-                    }
-                    Node::Split { first, second, .. } => {
-                        search(first, name, found);
-                        search(second, name, found);
-                    }
-                }
-            }
-            search(root, name, &mut found);
-        }
-        match found {
-            Some(id) => {
+    fn focus_target(&mut self, target: super::FocusId) -> bool {
+        for id in self.panes() {
+            if self
+                .root
+                .as_mut()
+                .and_then(|root| root.find_leaf_mut(id))
+                .is_some_and(|v| v.focus_target(target))
+            {
                 self.focus = id;
-                true
+                return true;
             }
-            None => false,
         }
+        false
     }
 }

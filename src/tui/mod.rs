@@ -1,10 +1,8 @@
 //! Retained-component TUI framework over ratatui.
 //!
-//! Components own their state and form a tree searchable by name, so
-//! background workers can update views through `App::call_on_name` callbacks
-//! delivered over the `UiSink` channel. Rendering is immediate-mode ratatui;
-//! events are dispatched down the focused path, unconsumed events fall back
-//! to global callbacks.
+//! Components own their state. Cross-component communication uses small
+//! state bindings and weak typed handles. Input follows the focus path;
+//! workers publish snapshots or enter the event loop through `UiSink`.
 
 pub mod actions;
 pub mod app;
@@ -34,10 +32,7 @@ pub mod views;
 pub mod workspace;
 
 pub use app::{App, LayerId, TerminalGuard, UiCallback, UiSink};
-pub use component::{
-    Boxed, Canvas, Component, DummyView, Nameable, NamedView, OnEventView, call_on_any,
-    call_on_name,
-};
+pub use component::{Boxed, Canvas, Component, DummyView, FocusId, OnEventView};
 pub use dialog::Dialog;
 pub use edit::EditView;
 pub use event::{Callback, Event, EventResult, Key, MouseButton, MouseEvent};

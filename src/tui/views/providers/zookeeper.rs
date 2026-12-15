@@ -1,7 +1,7 @@
 use crate::{
     interpreter::{ClickHouseAvailableQuirks, ContextArc, options::ChDigViews},
     tui::{
-        App, Dialog, Navigation, OnEventView, Resizable, Scrollable, TextView, ViewProvider,
+        App, Dialog, Navigation, Resizable, Scrollable, TextView, ViewProvider,
         event::{Event, EventResult, Key},
         views::sql_query_view::{Row as QueryResultRow, SQLQueryView},
     },

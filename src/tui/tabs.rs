@@ -18,7 +18,7 @@ struct Tab {
 
 /// Tabbed container: a list of the titles on the left and the active tab's
 /// content to the right of it. All tabs stay in the component tree, so name
-/// lookups reach the hidden ones too and `focus_name` switches to the tab
+/// lifecycle traversal reaches hidden tabs too and `focus_target` switches to the tab
 /// holding the target. The list may contain group headers (`add_group`),
 /// which are skipped when switching.
 ///
@@ -324,10 +324,10 @@ impl Component for Tabs {
         }
     }
 
-    fn focus_name(&mut self, name: &str) -> bool {
+    fn focus_target(&mut self, id: crate::tui::FocusId) -> bool {
         for i in 0..self.tabs.len() {
             if let Some(view) = &mut self.tabs[i].view
-                && view.focus_name(name)
+                && view.focus_target(id)
             {
                 self.active = i;
                 self.list_focused = false;
@@ -341,16 +341,16 @@ impl Component for Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::FocusId;
     use crate::tui::checkbox::Checkbox;
-    use crate::tui::component::{Nameable, call_on_name};
     use crate::tui::text::TextView;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Position;
 
     fn tabs() -> Tabs {
         Tabs::new()
-            .tab("First", Checkbox::new().with_name("first"))
-            .tab("Second", Checkbox::new().with_name("second"))
+            .tab("First", Checkbox::new())
+            .tab("Second", Checkbox::new())
             .tab("Third", TextView::new("read only"))
     }
 
@@ -390,10 +390,7 @@ mod tests {
         let mut tabs = tabs();
         // Content first: a checkbox toggles on space
         assert!(tabs.on_event(&Event::Char(' ')).is_consumed());
-        assert_eq!(
-            call_on_name(&mut tabs, "first", |c: &mut Checkbox| c.is_checked()),
-            Some(true)
-        );
+        assert!(row(&draw(&mut tabs, true), 0).contains("[x]"));
         // Shift-Tab leaves the content for the list, where Down switches
         assert!(tabs.on_event(&Event::Key(Key::BackTab)).is_consumed());
         assert!(tabs.list_focused);
@@ -404,10 +401,7 @@ mod tests {
         assert!(tabs.on_event(&Event::Key(Key::Tab)).is_consumed());
         assert!(!tabs.list_focused);
         assert!(tabs.on_event(&Event::Char(' ')).is_consumed());
-        assert_eq!(
-            call_on_name(&mut tabs, "second", |c: &mut Checkbox| c.is_checked()),
-            Some(true)
-        );
+        assert!(row(&draw(&mut tabs, true), 0).contains("[x]"));
         // A tab without focusable content keeps the list focused, and Tab
         // bubbles up
         tabs.set_active(2);
@@ -418,15 +412,14 @@ mod tests {
 
     #[test]
     fn hidden_tabs_stay_reachable() {
-        let mut tabs = tabs();
-        assert_eq!(
-            call_on_name(&mut tabs, "second", |c: &mut Checkbox| c.is_checked()),
-            Some(false)
-        );
-        assert!(tabs.focus_name("second"));
+        let id = FocusId::new();
+        let mut tabs = Tabs::new()
+            .tab("First", Checkbox::new())
+            .tab("Second", Checkbox::new().focusable(id));
+        assert!(tabs.focus_target(id));
         assert_eq!(tabs.active(), 1);
         assert!(!tabs.list_focused);
-        assert!(!tabs.focus_name("nosuch"));
+        assert!(!tabs.focus_target(FocusId::new()));
     }
 
     #[test]
@@ -452,7 +445,8 @@ mod tests {
     fn groups_are_skipped() {
         let mut tabs = Tabs::new();
         tabs.add_group("Group");
-        tabs.add_tab("  a", Checkbox::new().with_name("a"));
+        let id = FocusId::new();
+        tabs.add_tab("  a", Checkbox::new().focusable(id));
         tabs.add_tab("  b", Checkbox::new());
         assert_eq!(tabs.active(), 1, "the first real tab is active");
         assert!(tabs.on_event(&Event::Alt(Key::Down)).is_consumed());
@@ -471,7 +465,7 @@ mod tests {
             event: MouseEvent::Press(MouseButton::Left),
         };
         assert!(!tabs.on_event(&click).is_consumed());
-        assert!(tabs.focus_name("a"));
+        assert!(tabs.focus_target(id));
     }
 
     #[test]

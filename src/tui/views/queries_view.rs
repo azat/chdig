@@ -590,7 +590,6 @@ pub struct QueriesView {
     filter: Arc<Mutex<String>>,
     // Number of queries to render
     limit: Arc<Mutex<u64>>,
-    view_name: Arc<str>,
 
     #[allow(unused)]
     bg_runner: BackgroundRunner,
@@ -2013,7 +2012,6 @@ impl QueriesView {
             is_system_processes,
             filter,
             limit,
-            view_name: view_name.clone(),
             bg_runner,
         };
 

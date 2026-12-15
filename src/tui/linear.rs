@@ -290,9 +290,9 @@ impl Component for LinearLayout {
         }
     }
 
-    fn focus_name(&mut self, name: &str) -> bool {
+    fn focus_target(&mut self, id: crate::tui::FocusId) -> bool {
         for i in 0..self.children.len() {
-            if self.children[i].view.focus_name(name) {
+            if self.children[i].view.focus_target(id) {
                 self.focus = i;
                 return true;
             }

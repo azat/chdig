@@ -746,7 +746,7 @@ impl Navigation for App {
 
         let view = FlamelensView::new(fl, live, share);
         if has_flamelens_pane {
-            // present_view replaces the focused pane (focus_name above).
+            // Replace the pane selected by focus_slot above.
             let slot_pane = self.workspace().mux.focus();
             self.present_view(slot, view);
             // A view pane filled in the background (layout startup) must not

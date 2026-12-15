@@ -1,6 +1,5 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Rect, Size};
-use std::any::Any;
 
 use super::event::{Event, EventResult};
 
@@ -11,22 +10,16 @@ pub struct Canvas<'a> {
     pub cursor: Option<(u16, u16)>,
 }
 
-pub trait AsAny {
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-}
-
-impl<T: Any> AsAny for T {
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+/// Retained UI element. The child traversal drives lifecycle, messages and
+/// focus. Containers need no knowledge of the concrete children they wrap.
+pub trait Component: Send + 'static {
+    fn focusable(self, id: FocusId) -> FocusTarget<Self>
+    where
+        Self: Sized,
+    {
+        FocusTarget { id, view: self }
     }
-}
 
-/// Retained UI element rendered with ratatui.
-///
-/// Unlike idiomatic immediate-mode ratatui, components own their state and
-/// form a tree; the tree is searchable by name (`call_on_name`) so background
-/// workers can mutate views without holding references to them.
-pub trait Component: AsAny + Send + 'static {
     /// Process a UI message already deposited in this component's inbox.
     /// Returning the callback defers app mutations until the tree is released.
     fn receive(&mut self) -> Option<EventResult> {
@@ -59,7 +52,7 @@ pub trait Component: AsAny + Send + 'static {
         false
     }
 
-    /// Visit direct children (drives name lookup and focus traversal).
+    /// Visit direct children, including inactive tabs and panes.
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         let _ = f;
     }
@@ -73,85 +66,39 @@ pub trait Component: AsAny + Send + 'static {
         refreshed
     }
 
-    fn name(&self) -> Option<&str> {
-        None
-    }
-
-    /// Move focus to the descendant named `name`. Containers adjust their
-    /// focus index along the path. Returns true when found.
-    fn focus_name(&mut self, name: &str) -> bool {
-        if self.name() == Some(name) {
-            return true;
-        }
+    /// Containers adjust their focus along the successful path only.
+    fn focus_target(&mut self, id: FocusId) -> bool {
         let mut found = false;
         self.for_each_child(&mut |child| {
             if !found {
-                found = child.focus_name(name);
+                found = child.focus_target(id);
             }
         });
         found
     }
 }
 
-impl dyn Component {
-    pub fn downcast_mut<T: Component>(&mut self) -> Option<&mut T> {
-        self.as_any_mut().downcast_mut::<T>()
+/// An opaque focus capability. It cannot be used to inspect the target.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FocusId(u64);
+impl FocusId {
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+impl Default for FocusId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Depth-first traversal calling `f` on every component named `name`.
-/// A name carried by a wrapper (NamedView) resolves to its content as well,
-/// so downcasts to the inner view type succeed (cursive semantics).
-pub fn call_on_any(root: &mut dyn Component, name: &str, f: &mut dyn FnMut(&mut dyn Component)) {
-    if root.name() == Some(name) {
-        f(root);
-        // Same-named children get their visit from the recursion below.
-        root.for_each_child(&mut |child| {
-            if child.name() != Some(name) {
-                f(child);
-            }
-        });
-    }
-    root.for_each_child(&mut |child| call_on_any(child, name, f));
-}
-
-/// Find the component named `name` of type `V` and run `cb` on it.
-pub fn call_on_name<V: Component, F, R>(root: &mut dyn Component, name: &str, cb: F) -> Option<R>
-where
-    F: FnOnce(&mut V) -> R,
-{
-    let mut cb = Some(cb);
-    let mut result = None;
-    call_on_any(root, name, &mut |comp| {
-        if let Some(v) = comp.downcast_mut::<V>()
-            && let Some(cb) = cb.take()
-        {
-            result = Some(cb(v));
-        }
-    });
-    result
-}
-
-/// A component with an attached name for tree lookups.
-pub struct NamedView<V> {
-    name: String,
+pub struct FocusTarget<V> {
+    id: FocusId,
     view: V,
 }
-
-impl<V: Component> NamedView<V> {
-    pub fn new(name: impl Into<String>, view: V) -> Self {
-        Self {
-            name: name.into(),
-            view,
-        }
-    }
-
-    pub fn get_mut(&mut self) -> &mut V {
-        &mut self.view
-    }
-}
-
-impl<V: Component> Component for NamedView<V> {
+impl<V: Component> Component for FocusTarget<V> {
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, focused: bool) {
         self.view.draw(canvas, area, focused);
     }
@@ -172,22 +119,14 @@ impl<V: Component> Component for NamedView<V> {
         f(&mut self.view);
     }
 
-    fn name(&self) -> Option<&str> {
-        Some(&self.name)
-    }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.name == name || self.view.focus_name(name)
-    }
-}
-
-pub trait Nameable: Component + Sized {
-    fn with_name(self, name: impl Into<String>) -> NamedView<Self> {
-        NamedView::new(name, self)
+    fn focus_target(&mut self, id: FocusId) -> bool {
+        if self.id == id {
+            self.view.take_focus()
+        } else {
+            self.view.focus_target(id)
+        }
     }
 }
-
-impl<V: Component + Sized> Nameable for V {}
 
 /// Type-erased component (containers with heterogeneous children).
 pub struct Boxed(pub Box<dyn Component>);
@@ -217,10 +156,6 @@ impl Component for Boxed {
 
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(self.0.as_mut());
-    }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.0.focus_name(name)
     }
 }
 
@@ -428,9 +363,5 @@ impl<V: Component + 'static> Component for OnEventView<V> {
 
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(&mut self.inner);
-    }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.inner.focus_name(name)
     }
 }

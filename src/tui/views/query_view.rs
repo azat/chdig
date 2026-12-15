@@ -2,7 +2,6 @@
 // framework (src/tui). Callers arrive with the queries view port.
 
 use crate::interpreter::{BackgroundRunner, ContextArc, EventOwner, Query, WorkerEvent};
-use crate::tui::app::App;
 use crate::tui::component::{Canvas, Component, OnEventView};
 use crate::tui::event::{Event, EventResult};
 use crate::tui::style::{Color, StyledString};
@@ -491,9 +490,5 @@ impl Component for QueryView {
 
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(&mut self.table);
-    }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.table.focus_name(name)
     }
 }

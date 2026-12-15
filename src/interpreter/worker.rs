@@ -22,7 +22,7 @@ use clickhouse_rs::types::Progress;
 
 use crate::tui::views::text_log_view::TextLogView;
 use crate::tui::{
-    App, Dialog, DummyView, Event as UiEvent, LinearLayout, Navigation, OnEventView, Resizable,
+    App, Dialog, DummyView, Event as UiEvent, LinearLayout, Navigation, Resizable,
     Scrollable, TextView, UiSink,
 };
 use futures::channel::mpsc;
@@ -224,7 +224,7 @@ pub enum Event {
     // (database, table)
     AsynchronousInserts(String, String),
     // (content to share via pastila)
-    ShareLogs(OpaquePayload<String>),
+    ShareLogs(OpaquePayload<String>, crate::tui::LayerId),
     // (queries, query_ids, start, end)
     PerfettoExport(
         OpaquePayload<Vec<Query>>,
@@ -1845,18 +1845,18 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
         }
-        Event::ShareLogs(content) => {
+        Event::ShareLogs(content, layer) => {
             // .terminal renders the ANSI colors (from LogViewBase::write_text)
             let url = pastila::upload_encrypted(&content.0, &pastila, ".terminal", |message| {
                 update_statusbar(&cb_sink, message)
             })
             .await;
-            // Remove the "Uploading logs..." dialog by name: the user may have
+            // Remove the "Uploading logs..." dialog by ID: the user may have
             // dismissed it already (its EventOwner aborts only a still-running
             // upload), and then a blind pop would remove an unrelated layer.
             cb_sink
-                .send(Box::new(|app: &mut App| {
-                    app.remove_layer_by_name("uploading_logs");
+                .send(Box::new(move |app: &mut App| {
+                    app.close_layer(layer);
                 }))
                 .unwrap_or_default();
             let url = url?;

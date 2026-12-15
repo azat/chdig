@@ -237,8 +237,4 @@ impl Component for TextLogView {
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(&mut self.inner_view);
     }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.inner_view.focus_name(name)
-    }
 }
