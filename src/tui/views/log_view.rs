@@ -644,7 +644,7 @@ impl LogContent {
         let row_start = if log_idx == 0 {
             0
         } else {
-            self.log_cumulative_rows[log_idx - 1]
+            self.log_cumulative_rows.get(log_idx - 1)?
         };
         let row_within_log = display_row - row_start;
 
@@ -656,10 +656,7 @@ impl LogContent {
         if log_idx == 0 {
             0
         } else {
-            self.log_cumulative_rows
-                .get(log_idx - 1)
-                .copied()
-                .unwrap_or(0)
+            self.log_cumulative_rows.get(log_idx - 1).unwrap_or(0)
         }
     }
 
@@ -971,6 +968,11 @@ impl LogContent {
         self.refresh_column_widths();
 
         if new_batch {
+            // Two fetches can be batched in one turn. A pending gap from the
+            // previous fetch is no longer necessarily contiguous with this one.
+            if self.descending && self.logs.len() != self.log_cumulative_rows.len() {
+                self.log_cumulative_rows.clear();
+            }
             self.stream_insert_pos = 0;
         }
         if self.descending {
@@ -978,9 +980,6 @@ impl LogContent {
             // block, so each block goes right after the previous blocks of the
             // same fetch, in front of the older pre-existing logs.
             let before = self.logs.len();
-            if self.stream_insert_pos < before {
-                self.log_cumulative_rows.clear();
-            }
             self.logs.insert_at(self.stream_insert_pos, logs);
             self.stream_insert_pos += self.logs.len() - before;
         } else {
@@ -1019,11 +1018,19 @@ impl LogContent {
             && !self.log_cumulative_rows.is_empty()
             && visible_count >= self.log_cumulative_rows.len();
 
-        let start_idx = if can_do_incremental {
-            self.log_cumulative_rows.len()
+        // All unmeasured blocks of one fetch form a single gap. In DESC
+        // mode the older suffix stays cached; shift its page offsets only.
+        let (start_idx, end_idx) = if can_do_incremental {
+            let missing = visible_count - self.log_cumulative_rows.len();
+            let end = if self.descending {
+                self.stream_insert_pos
+            } else {
+                visible_count
+            };
+            (end - missing, end)
         } else {
             self.log_cumulative_rows.clear();
-            0
+            (0, visible_count)
         };
 
         let mut max_width = if can_do_incremental {
@@ -1036,20 +1043,16 @@ impl LogContent {
         } else {
             0
         };
-        let mut cumulative = if can_do_incremental {
-            *self.log_cumulative_rows.last().unwrap()
-        } else {
-            0
-        };
+        let mut cumulative = self.log_to_display_row(start_idx);
 
         let identifier_maps = self.maps.as_deref();
-        let mut rows = Vec::with_capacity(visible_count - start_idx);
+        let mut rows = Vec::with_capacity(end_idx - start_idx);
 
         // Build cumulative row counts by computing styled strings on-demand
         // We compute them here just to count rows, then discard them (saves memory)
         // NOTE: a non-incremental pass (resize, wrap or filter toggle) re-reads
         // every entry from the store, i.e. the whole backing file.
-        for i in start_idx..visible_count {
+        for i in start_idx..end_idx {
             if i % 128 == 0 {
                 ctx.check()?;
             }
@@ -1076,7 +1079,7 @@ impl LogContent {
             rows.push(cumulative);
         }
 
-        self.log_cumulative_rows.insert(start_idx, rows);
+        self.log_cumulative_rows.insert_rows(start_idx, rows);
         self.max_width = max_width;
         self.max_message_offset = max_message_offset;
         self.last_computed_width = width;
@@ -1105,7 +1108,7 @@ impl LogContent {
     }
 
     fn update_content_size(&mut self) {
-        self.scroll.content_h = self.log_cumulative_rows.last().copied().unwrap_or(0);
+        self.scroll.content_h = self.log_cumulative_rows.total();
         let mut content_w = usize::max(self.max_width, self.scroll.viewport_w);
         // Extend the scrollable width so that the message column can reach
         // the left edge (see max_message_offset)
@@ -1189,22 +1192,30 @@ impl LogContent {
 
     fn draw_content(&self, canvas: &mut Canvas<'_>, area: Rect) {
         let start_row = self.scroll.offset_y;
-        let end_row = start_row + area.height as usize;
-        let total_rows = self.log_cumulative_rows.last().copied().unwrap_or(0);
-
-        let identifier_maps = self.maps.as_deref();
-
-        for display_row in start_row..end_row.min(total_rows) {
-            // Binary search to find which log this display row belongs to
-            if let Some((log_idx, row_within_log)) = self.display_row_to_log(display_row)
-                && let Some(styled) =
-                    self.with_visible_log(log_idx, |log| self.render_log(log, identifier_maps).0)
-                && let Some(row) =
-                    wrap_styled(&styled, self.last_computed_width).get(row_within_log)
+        let Some((mut index, mut skip)) = self.display_row_to_log(start_row) else {
+            return;
+        };
+        // A stack trace can fill the entire viewport. Format and wrap it
+        // once per frame, rather than once per physical screen line.
+        let mut y = area.y;
+        while y < area.bottom() && index < self.visible_log_count() {
+            let Some(styled) =
+                self.with_visible_log(index, |log| self.render_log(log, self.maps.as_deref()).0)
+            else {
+                break;
+            };
+            for row in wrap_styled(&styled, self.last_computed_width)
+                .iter()
+                .skip(skip)
             {
-                let y = area.y + (display_row - start_row) as u16;
                 self.print_row(canvas, area, y, row);
+                y += 1;
+                if y == area.bottom() {
+                    break;
+                }
             }
+            index += 1;
+            skip = 0;
         }
     }
 
@@ -1543,7 +1554,7 @@ impl Component for LogViewBase {
             let prefix = content.stream_insert_pos.saturating_sub(added);
             let insertion = self.log_to_display_row(prefix);
             if insertion <= self.scroll.offset_y {
-                let new_rows = content.log_cumulative_rows.last().copied().unwrap_or(0);
+                let new_rows = content.log_cumulative_rows.total();
                 content.scroll.offset_y += new_rows.saturating_sub(self.scroll.content_h);
             }
         }
@@ -2168,7 +2179,21 @@ mod tests {
         model.content.push_logs(vec![entry(2), entry(1)], true);
         let old = model.snapshot(&ctx).unwrap().content;
         model.content.push_logs(vec![entry(4)], true);
+        let interim = model.snapshot(&ctx).unwrap().content;
         model.content.push_logs(vec![entry(3)], false);
+        let merged = model.snapshot(&ctx).unwrap().content;
+        assert_eq!(
+            interim.log_to_display_row(2),
+            old.log_to_display_row(1) + interim.log_to_display_row(1)
+        );
+        assert_eq!(
+            merged.log_to_display_row(3),
+            old.log_to_display_row(1) + merged.log_to_display_row(2)
+        );
+        for i in 0..4 {
+            let row = merged.log_to_display_row(i);
+            assert_eq!(merged.display_row_to_log(row), Some((i, 0)));
+        }
         model
             .update(
                 LogMessage::Layout {

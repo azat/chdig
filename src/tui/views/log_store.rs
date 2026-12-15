@@ -7,8 +7,17 @@ use std::sync::{Arc, Mutex};
 /// appends or prepends a block. Only the page at the splice can need copying.
 #[derive(Clone, Default)]
 pub(super) struct Pages<T> {
-    pages: Arc<Vec<(usize, Arc<Vec<T>>)>>,
+    pages: Arc<Vec<Page<T>>>,
     len: usize,
+}
+
+#[derive(Clone)]
+struct Page<T> {
+    start: usize,
+    // For cumulative row counts, the number of rows inserted ahead of
+    // this page since it was measured. Always zero in the file index.
+    shift: usize,
+    values: Arc<Vec<T>>,
 }
 
 impl<T: Clone> Pages<T> {
@@ -22,65 +31,81 @@ impl<T: Clone> Pages<T> {
         self.pages = Arc::default();
         self.len = 0;
     }
-    pub fn get(&self, index: usize) -> Option<&T> {
+    fn page(&self, index: usize) -> Option<&Page<T>> {
         let page = self
             .pages
-            .partition_point(|(start, _)| *start <= index)
+            .partition_point(|p| p.start <= index)
             .checked_sub(1)?;
-        let (start, data) = &self.pages[page];
-        data.get(index - start)
+        self.pages.get(page)
     }
-    pub fn last(&self) -> Option<&T> {
-        self.pages.last()?.1.last()
-    }
-
-    pub fn insert(&mut self, pos: usize, values: Vec<T>) {
+    fn splice(&mut self, pos: usize, values: Vec<T>, shift: usize) {
         if values.is_empty() {
             return;
         }
         assert!(pos <= self.len);
         let pages = Arc::make_mut(&mut self.pages);
-        let at = pages.partition_point(|(start, _)| *start < pos);
+        let at = pages.partition_point(|page| page.start < pos);
         if at > 0 {
-            let (start, prev) = &mut pages[at - 1];
-            if pos < *start + prev.len() {
-                let tail = Arc::make_mut(prev).split_off(pos - *start);
-                pages.insert(at, (pos, Arc::new(tail)));
+            let prev = &mut pages[at - 1];
+            if pos < prev.start + prev.values.len() {
+                let tail = Arc::make_mut(&mut prev.values).split_off(pos - prev.start);
+                let tail = Page {
+                    start: pos,
+                    shift: prev.shift,
+                    values: Arc::new(tail),
+                };
+                pages.insert(at, tail);
             }
         }
         let count = values.len();
-        for (start, _) in &mut pages[at..] {
-            *start += count;
+        for page in &mut pages[at..] {
+            page.start += count;
+            page.shift += shift;
         }
         // Pack small tailing updates instead of growing the page directory
         // by one entry each time a single log line arrives.
-        if at > 0 && pages[at - 1].1.len() + count <= 1024 {
-            Arc::make_mut(&mut pages[at - 1].1).extend(values);
+        if at > 0 && pages[at - 1].shift == 0 && pages[at - 1].values.len() + count <= 1024 {
+            Arc::make_mut(&mut pages[at - 1].values).extend(values);
         } else {
-            pages.insert(at, (pos, Arc::new(values)));
+            pages.insert(
+                at,
+                Page {
+                    start: pos,
+                    shift: 0,
+                    values: Arc::new(values),
+                },
+            );
         }
         self.len += count;
     }
 }
 
-impl<T: Clone> std::ops::Index<usize> for Pages<T> {
-    type Output = T;
-    fn index(&self, index: usize) -> &T {
-        self.get(index).unwrap()
-    }
-}
-
 impl Pages<usize> {
+    pub fn get(&self, index: usize) -> Option<usize> {
+        let p = self.page(index)?;
+        Some(p.values.get(index - p.start)? + p.shift)
+    }
+    pub fn total(&self) -> usize {
+        self.pages
+            .last()
+            .map_or(0, |p| p.values.last().unwrap() + p.shift)
+    }
+    pub fn insert_rows(&mut self, pos: usize, values: Vec<usize>) {
+        let before = pos.checked_sub(1).map_or(0, |i| self.get(i).unwrap());
+        let shift = values.last().map_or(0, |end| end - before);
+        self.splice(pos, values, shift);
+    }
     pub fn binary_search(&self, value: &usize) -> Result<usize, usize> {
         let at = self
             .pages
-            .partition_point(|(_, rows)| rows.last().unwrap() < value);
-        let Some((start, rows)) = self.pages.get(at) else {
+            .partition_point(|p| p.values.last().unwrap() + p.shift < *value);
+        let Some(p) = self.pages.get(at) else {
             return Err(self.len);
         };
-        rows.binary_search(value)
-            .map(|i| start + i)
-            .map_err(|i| start + i)
+        p.values
+            .binary_search(&(*value - p.shift))
+            .map(|i| p.start + i)
+            .map_err(|i| p.start + i)
     }
 }
 
@@ -119,9 +144,17 @@ struct IndexEntry {
 enum Backing {
     // Nothing pushed yet, the temp file is created lazily.
     Unopened,
-    File { file: Arc<File>, end: u64 },
+    File { file: Arc<LogFile>, end: u64 },
     // Fallback if the temp file cannot be created (behaves like the old Vec).
     Memory(Arc<Vec<LogEntry>>),
+}
+
+struct LogFile {
+    file: File,
+    // The portable read_exact_at fallback seeks on the same descriptor as
+    // the writer. Unix readers use pread, so they never wait for the writer.
+    #[cfg(not(unix))]
+    cursor: Mutex<()>,
 }
 
 const CACHE_WINDOW: usize = 256;
@@ -171,7 +204,7 @@ impl LogStore {
 
     pub fn append(&mut self, batch: Vec<LogEntry>) {
         match self.write_batch(&batch) {
-            Some(index) => self.index.insert(self.index.len(), index),
+            Some(index) => self.index.splice(self.index.len(), index, 0),
             None => {
                 if let Backing::Memory(entries) = &mut self.backing {
                     Arc::make_mut(entries).extend(batch);
@@ -194,7 +227,7 @@ impl LogStore {
                         cache.entries.clear();
                     }
                 }
-                self.index.insert(pos, index);
+                self.index.splice(pos, index, 0);
             }
             None => {
                 if let Backing::Memory(entries) = &mut self.backing {
@@ -229,7 +262,8 @@ impl LogStore {
         let mut entries = Vec::with_capacity(end - start);
         let mut buf = Vec::new();
         for i in start..end {
-            let entry = self.index[i];
+            let page = self.index.page(i)?;
+            let entry = page.values[i - page.start];
             buf.resize(entry.len as usize, 0);
             if let Err(e) = read_exact_at(file, entry.offset, &mut buf) {
                 log::error!("LogStore: failed to read log entry: {}", e);
@@ -254,7 +288,11 @@ impl LogStore {
         if let Backing::Unopened = self.backing {
             self.backing = match tempfile::tempfile() {
                 Ok(file) => Backing::File {
-                    file: Arc::new(file),
+                    file: Arc::new(LogFile {
+                        file,
+                        #[cfg(not(unix))]
+                        cursor: Mutex::new(()),
+                    }),
                     end: 0,
                 },
                 Err(e) => {
@@ -273,7 +311,9 @@ impl LogStore {
         let mut index = Vec::with_capacity(batch.len());
         let mut buf = Vec::new();
         let result = (|| -> io::Result<()> {
-            let mut file = file.as_ref();
+            #[cfg(not(unix))]
+            let _guard = file.cursor.lock().unwrap();
+            let mut file = &file.file;
             file.seek(SeekFrom::Start(*end))?;
             let mut out = BufWriter::new(file);
             for entry in batch {
@@ -299,14 +339,16 @@ impl LogStore {
 }
 
 #[cfg(unix)]
-fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+fn read_exact_at(file: &LogFile, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
+    file.file.read_exact_at(buf, offset)
 }
 
 #[cfg(not(unix))]
-fn read_exact_at(mut file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+fn read_exact_at(file: &LogFile, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     use std::io::Read;
+    let _guard = file.cursor.lock().unwrap();
+    let mut file = &file.file;
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)
 }
