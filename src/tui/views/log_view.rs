@@ -6,10 +6,12 @@ use std::collections::{BTreeSet, HashMap, hash_map::DefaultHasher};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::sync::Arc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::common::RelativeDateTime;
 use crate::interpreter::{ContextArc, TextLogArguments, WorkerEvent};
+use crate::model::{Model, ModelContext, ModelHandle, ModelMessage, ModelSender};
 use crate::tui::app::App;
 use crate::tui::component::{Canvas, Component, Nameable, NamedView, OnEventView};
 use crate::tui::dialog::Dialog;
@@ -21,8 +23,8 @@ use crate::tui::style::{
     Color, Modifier, Row, Style, StyledString, invert_style, pad_column, print_str, row_width,
     str_width, wrap_styled,
 };
-use crate::tui::views::log_store::{LogEntry, LogStore};
-use crate::tui::views::text_log_view::TextLogView;
+use crate::tui::views::log_store::{LogEntry, LogStore, Pages};
+use crate::tui::views::text_log_view::{DateTimeArc, TextLogView, decode_logs};
 use crate::utils::{find_common_hostname_prefix_and_suffix, strip_hostname as strip_host};
 
 // Hash-based color function matching ClickHouse's setColor from terminalColors.cpp
@@ -314,6 +316,7 @@ enum ScrollStrategy {
 }
 
 // Row-based scroll state (usize offsets: log row counts exceed u16)
+#[derive(Clone)]
 struct ScrollCore {
     offset_x: usize,
     offset_y: usize,
@@ -386,7 +389,9 @@ impl ScrollCore {
     }
 }
 
-pub struct LogViewBase {
+/// One writer owns the store. A published layout has its own read window and
+/// shares immutable pages and filter maps, never the writer's mutable cache.
+struct LogContent {
     max_width: usize,
     // Largest message-column start: the horizontal scroll range is extended
     // to max_message_offset + viewport width, so that seeking can bring any
@@ -400,7 +405,6 @@ pub struct LogViewBase {
 
     needs_relayout: bool,
 
-    search_direction_forward: bool,
     search_regex: Option<Regex>,
     matched_row: Option<usize>,
     matched_col: Option<usize>,
@@ -430,7 +434,8 @@ pub struct LogViewBase {
 
     // Filter mode state
     filter_mode: bool,
-    filter_identifiers: HashMap<String, FilterType>,
+    filter_identifiers: Arc<HashMap<String, FilterType>>,
+    maps: Option<Arc<IdentifierMaps>>,
     active_filter: Option<FilterType>,
 
     logs: LogStore,
@@ -443,15 +448,15 @@ pub struct LogViewBase {
 
     // When filtering is active, stores indices into self.logs for visible entries
     // Empty when no filter is active (all logs visible)
-    filtered_log_indices: Vec<usize>,
+    filtered_log_indices: Arc<Vec<usize>>,
 
     // Cumulative row counts: log_cumulative_rows[i] = total rows in logs 0..i
     // This allows O(log n) binary search to map display_row -> log_index
-    log_cumulative_rows: Vec<usize>,
+    log_cumulative_rows: Pages<usize>,
     last_computed_width: usize,
 }
 
-impl Default for LogViewBase {
+impl Default for LogContent {
     fn default() -> Self {
         Self {
             max_width: 0,
@@ -459,7 +464,6 @@ impl Default for LogViewBase {
             scroll: ScrollCore::default(),
             last_area: Rect::default(),
             needs_relayout: false,
-            search_direction_forward: false,
             search_regex: None,
             matched_row: None,
             matched_col: None,
@@ -475,23 +479,47 @@ impl Default for LogViewBase {
             column_widths: ColumnWidths::default(),
             loading: true,
             filter_mode: false,
-            filter_identifiers: HashMap::new(),
+            filter_identifiers: Arc::default(),
+            maps: None,
             active_filter: None,
             logs: LogStore::new(),
             stream_insert_pos: 0,
-            filtered_log_indices: Vec::new(),
-            log_cumulative_rows: Vec::new(),
+            filtered_log_indices: Arc::default(),
+            log_cumulative_rows: Pages::default(),
             last_computed_width: usize::MAX,
         }
     }
 }
 
-impl LogViewBase {
+impl LogContent {
+    fn reader(&self) -> Self {
+        Self {
+            logs: self.logs.reader(),
+            cluster: self.cluster,
+            wrap: self.wrap,
+            descending: self.descending,
+            host_strip: self.host_strip.clone(),
+            align_columns: self.align_columns,
+            column_widths: self.column_widths,
+            loading: self.loading,
+            filter_mode: self.filter_mode,
+            active_filter: self.active_filter.clone(),
+            filter_identifiers: self.filter_identifiers.clone(),
+            maps: self.maps.clone(),
+            filtered_log_indices: self.filtered_log_indices.clone(),
+            log_cumulative_rows: self.log_cumulative_rows.clone(),
+            max_width: self.max_width,
+            max_message_offset: self.max_message_offset,
+            stream_insert_pos: self.stream_insert_pos,
+            last_computed_width: self.last_computed_width,
+            ..Default::default()
+        }
+    }
     // Call f with the log at the given visible index (logs live on disk, so
     // only a borrow scoped to the store's cache can be handed out).
     // If filtering is active, maps through filtered_log_indices
     fn with_visible_log<R>(&self, visible_idx: usize, f: impl FnOnce(&LogEntry) -> R) -> Option<R> {
-        if self.filtered_log_indices.is_empty() {
+        if self.active_filter.is_none() || self.filter_mode {
             self.logs.with_entry(visible_idx, f)
         } else {
             self.filtered_log_indices
@@ -527,7 +555,7 @@ impl LogViewBase {
             // appended, so reserve the widest tag per category on top of the
             // raw width (a slight over-estimation for the widest value)
             let mut tags = ColumnWidths::default();
-            for (id, filter_type) in &self.filter_identifiers {
+            for (id, filter_type) in self.filter_identifiers.iter() {
                 let tag = id.width() + 2;
                 let max_tag = match filter_type {
                     FilterType::QueryId(_) => &mut tags.query_id,
@@ -551,7 +579,7 @@ impl LogViewBase {
 
     // Get count of visible logs
     fn visible_log_count(&self) -> usize {
-        if self.filtered_log_indices.is_empty() {
+        if self.active_filter.is_none() || self.filter_mode {
             self.logs.len()
         } else {
             self.filtered_log_indices.len()
@@ -559,7 +587,7 @@ impl LogViewBase {
     }
 
     // Get identifier maps for rendering with highlights
-    fn get_identifier_maps(&self) -> Option<IdentifierMaps> {
+    fn build_identifier_maps(&self) -> Option<IdentifierMaps> {
         if !self.filter_mode {
             return None;
         }
@@ -571,7 +599,7 @@ impl LogViewBase {
             host_name_map: HashMap::new(),
         };
 
-        for (id, filter_type) in &self.filter_identifiers {
+        for (id, filter_type) in self.filter_identifiers.iter() {
             match filter_type {
                 FilterType::QueryId(val) => {
                     identifier_maps.query_id_map.insert(val.clone(), id.clone());
@@ -616,7 +644,7 @@ impl LogViewBase {
         let row_start = if log_idx == 0 {
             0
         } else {
-            self.log_cumulative_rows[log_idx - 1]
+            self.log_cumulative_rows.get(log_idx - 1)?
         };
         let row_within_log = display_row - row_start;
 
@@ -628,10 +656,7 @@ impl LogViewBase {
         if log_idx == 0 {
             0
         } else {
-            self.log_cumulative_rows
-                .get(log_idx - 1)
-                .copied()
-                .unwrap_or(0)
+            self.log_cumulative_rows.get(log_idx - 1).unwrap_or(0)
         }
     }
 
@@ -648,7 +673,7 @@ impl LogViewBase {
         let bottom = top + self.scroll.viewport_h.saturating_sub(1);
         let half = self.scroll.viewport_w / 2;
 
-        let identifier_maps = self.get_identifier_maps();
+        let identifier_maps = self.maps.as_deref();
         let mut offsets: Vec<usize> = Vec::new();
         let mut prev_log_idx = usize::MAX;
         for row in top..=bottom {
@@ -661,9 +686,7 @@ impl LogViewBase {
             prev_log_idx = log_idx;
 
             let line_offsets = self
-                .with_visible_log(log_idx, |log| {
-                    self.render_log(log, identifier_maps.as_ref()).1
-                })
+                .with_visible_log(log_idx, |log| self.render_log(log, identifier_maps).1)
                 .unwrap_or_default();
             if offsets.len() < line_offsets.len() {
                 offsets.resize(line_offsets.len(), 0);
@@ -695,13 +718,16 @@ impl LogViewBase {
         self.scroll.set_offset(target, top);
     }
 
-    fn extract_identifiers(&mut self) {
+    fn extract_identifiers(&mut self, ctx: &ModelContext<'_>) -> Result<()> {
         let mut query_ids: HashMap<String, usize> = HashMap::new();
         let mut logger_names: HashMap<String, usize> = HashMap::new();
         let mut levels: HashMap<String, usize> = HashMap::new();
         let mut host_names: HashMap<String, usize> = HashMap::new();
 
         for i in 0..self.logs.len() {
+            if i % 256 == 0 {
+                ctx.check()?;
+            }
             self.logs.with_entry(i, |log| {
                 if let Some(ref query_id) = log.query_id
                     && !query_id.is_empty()
@@ -716,62 +742,50 @@ impl LogViewBase {
             });
         }
 
-        self.filter_identifiers.clear();
+        let mut identifiers = HashMap::new();
         let mut counter = 1;
 
         for query_id in query_ids.keys() {
             let id = format!("q{}", counter);
-            self.filter_identifiers
-                .insert(id, FilterType::QueryId(query_id.clone()));
+            identifiers.insert(id, FilterType::QueryId(query_id.clone()));
             counter += 1;
         }
 
         counter = 1;
         for logger_name in logger_names.keys() {
             let id = format!("l{}", counter);
-            self.filter_identifiers
-                .insert(id, FilterType::LoggerName(logger_name.clone()));
+            identifiers.insert(id, FilterType::LoggerName(logger_name.clone()));
             counter += 1;
         }
 
         counter = 1;
         for level in levels.keys() {
             let id = format!("v{}", counter);
-            self.filter_identifiers
-                .insert(id, FilterType::Level(level.clone()));
+            identifiers.insert(id, FilterType::Level(level.clone()));
             counter += 1;
         }
 
         counter = 1;
         for host_name in host_names.keys() {
             let id = format!("h{}", counter);
-            self.filter_identifiers
-                .insert(id, FilterType::HostName(host_name.clone()));
+            identifiers.insert(id, FilterType::HostName(host_name.clone()));
             counter += 1;
         }
+        self.filter_identifiers = Arc::new(identifiers);
+        self.maps = self.build_identifier_maps().map(Arc::new);
+        Ok(())
     }
 
-    fn rebuild_content_with_highlights(&mut self) {
+    fn apply_filter(&mut self, ctx: &ModelContext<'_>) -> Result<()> {
         self.refresh_column_widths();
-        self.filtered_log_indices.clear();
-        self.needs_relayout = true;
-        self.compute_rows();
-    }
-
-    fn rebuild_content_normal(&mut self) {
-        self.refresh_column_widths();
-        self.filtered_log_indices.clear();
-        self.needs_relayout = true;
-        self.compute_rows();
-    }
-
-    fn apply_filter(&mut self) {
-        self.refresh_column_widths();
-        self.filtered_log_indices.clear();
+        self.filtered_log_indices = Arc::default();
 
         if let Some(ref filter) = self.active_filter {
             let mut indices = Vec::new();
             for idx in 0..self.logs.len() {
+                if idx % 256 == 0 {
+                    ctx.check()?;
+                }
                 let matches = self.logs.with_entry(idx, |log| match filter {
                     FilterType::QueryId(val) => log.query_id.as_ref() == Some(val),
                     FilterType::LoggerName(val) => log.logger_name.as_ref() == Some(val),
@@ -782,14 +796,13 @@ impl LogViewBase {
                     indices.push(idx);
                 }
             }
-            self.filtered_log_indices = indices;
+            self.filtered_log_indices = Arc::new(indices);
         }
 
-        self.needs_relayout = true;
-        self.compute_rows();
+        Ok(())
     }
 
-    fn search_in_direction(&mut self, forward: bool) -> bool {
+    fn search_in_direction(&mut self, forward: bool, ctx: &ModelContext<'_>) -> bool {
         if self.search_regex.is_none() {
             return false;
         }
@@ -801,11 +814,15 @@ impl LogViewBase {
             .unwrap_or(0);
 
         let total_logs = self.visible_log_count();
-        let identifier_maps = self.get_identifier_maps();
+        let maps = self.maps.clone();
+        let identifier_maps = maps.as_deref();
 
         if forward {
             for log_idx in (start_log_idx..total_logs).chain(0..start_log_idx) {
-                if self.search_log(log_idx, start_log_idx, &identifier_maps, forward) {
+                if ctx.cancelled() {
+                    return false;
+                }
+                if self.search_log(log_idx, start_log_idx, identifier_maps, forward) {
                     return true;
                 }
             }
@@ -814,7 +831,10 @@ impl LogViewBase {
                 .rev()
                 .chain((start_log_idx + 1..total_logs).rev())
             {
-                if self.search_log(log_idx, start_log_idx, &identifier_maps, forward) {
+                if ctx.cancelled() {
+                    return false;
+                }
+                if self.search_log(log_idx, start_log_idx, identifier_maps, forward) {
                     return true;
                 }
             }
@@ -827,12 +847,10 @@ impl LogViewBase {
         &mut self,
         log_idx: usize,
         start_log_idx: usize,
-        identifier_maps: &Option<IdentifierMaps>,
+        identifier_maps: Option<&IdentifierMaps>,
         forward: bool,
     ) -> bool {
-        let styled = self.with_visible_log(log_idx, |log| {
-            self.render_log(log, identifier_maps.as_ref()).0
-        });
+        let styled = self.with_visible_log(log_idx, |log| self.render_log(log, identifier_maps).0);
         if let Some(styled) = styled {
             let display_row_start = self.log_to_display_row(log_idx);
             let rows = wrap_styled(&styled, self.last_computed_width);
@@ -889,60 +907,11 @@ impl LogViewBase {
         false
     }
 
-    fn update_search_forward(&mut self) -> bool {
-        self.search_in_direction(true)
-    }
-
-    fn update_search_reverse(&mut self) -> bool {
-        self.search_in_direction(false)
-    }
-
-    fn update_search(&mut self) -> bool {
-        // In case of resize we can have less rows then before,
-        // so reset the matched_row for this scenario to avoid out-of-bound access.
-        let total_rows = self.log_cumulative_rows.last().copied().unwrap_or(0);
-        if total_rows < self.matched_row.unwrap_or_default() {
-            self.matched_row = None;
-        }
-        if self.search_direction_forward {
-            return self.update_search_forward();
-        } else {
-            return self.update_search_reverse();
-        }
-    }
-
-    fn set_options(&mut self, options: &str) -> Result<()> {
-        if options.is_empty() {
-        } else if options == "S" {
-            self.wrap = !self.wrap;
-            log::trace!("Toggle wrap mode, switched to {}", self.wrap);
-        } else {
-            return Err(Error::msg(format!("Invalid options: {}", options)));
-        }
-        return Ok(());
-    }
-
     fn push_logs(&mut self, logs: Vec<LogEntry>, new_batch: bool) {
         log::trace!("Add {} log entries", logs.len());
 
         if logs.is_empty() {
             return;
-        }
-
-        // In descending mode the "head" is the top of the viewport, otherwise it's the bottom.
-        let old_total_rows = self.log_cumulative_rows.last().copied().unwrap_or(0);
-        let viewport_top = self.scroll.offset_y;
-        let viewport_bottom = viewport_top + self.scroll.viewport_h.saturating_sub(1);
-        let at_head = if self.descending {
-            viewport_top == 0
-        } else {
-            old_total_rows == 0 || viewport_bottom + 1 >= old_total_rows
-        };
-        // If the user scrolled away from the head, pin the viewport so incoming rows do
-        // not yank them around (for DESC we still need to shift below, since prepending
-        // rotates every row index).
-        if !at_head {
-            self.scroll.strategy = ScrollStrategy::KeepRow;
         }
 
         // The strip pair must cover every distinct hostname seen so far: any
@@ -999,54 +968,25 @@ impl LogViewBase {
         self.refresh_column_widths();
 
         if new_batch {
+            // Two fetches can be batched in one turn. A pending gap from the
+            // previous fetch is no longer necessarily contiguous with this one.
+            if self.descending && self.logs.len() != self.log_cumulative_rows.len() {
+                self.log_cumulative_rows.clear();
+            }
             self.stream_insert_pos = 0;
         }
-        // Row where the new entries land, in pre-push coordinates (best-effort
-        // under an active filter, where log_cumulative_rows indexes visible
-        // entries only): inserts below the viewport must not shift it.
-        let insert_row = if self.stream_insert_pos == 0 {
-            0
-        } else {
-            self.log_cumulative_rows
-                .get(self.stream_insert_pos - 1)
-                .copied()
-                .unwrap_or(old_total_rows)
-        };
         if self.descending {
             // The fetch arrives newest-first (ORDER BY ... DESC) block by
             // block, so each block goes right after the previous blocks of the
             // same fetch, in front of the older pre-existing logs.
-            let count = logs.len();
+            let before = self.logs.len();
             self.logs.insert_at(self.stream_insert_pos, logs);
-            self.stream_insert_pos += count;
-            // Indices of existing logs shifted, so incremental compute_rows() is unsafe.
-            self.log_cumulative_rows.clear();
+            self.stream_insert_pos += self.logs.len() - before;
         } else {
             self.logs.append(logs);
         }
 
-        if self.filter_mode {
-            self.extract_identifiers();
-            self.rebuild_content_with_highlights();
-        } else if self.active_filter.is_some() {
-            self.apply_filter();
-        } else {
-            self.needs_relayout = true;
-            self.compute_rows();
-        }
-
-        // After inserting above the viewport, shift it down by the number of rows
-        // added so the user keeps looking at the same logical entry they were
-        // reading before.
-        if self.descending && !at_head && insert_row <= viewport_top {
-            let new_total_rows = self.log_cumulative_rows.last().copied().unwrap_or(0);
-            let delta = new_total_rows.saturating_sub(old_total_rows);
-            if delta > 0 {
-                let x = self.scroll.offset_x;
-                let y = self.scroll.offset_y + delta;
-                self.scroll.set_offset(x, y);
-            }
-        }
+        self.needs_relayout = true;
     }
 
     fn wrap_width(&self) -> usize {
@@ -1057,7 +997,7 @@ impl LogViewBase {
         }
     }
 
-    fn compute_rows(&mut self) {
+    fn compute_rows(&mut self, ctx: &ModelContext<'_>) -> Result<()> {
         let width = self.wrap_width();
 
         // On resize/wrap change row indices shift, so the old matched_row is invalid
@@ -1073,15 +1013,24 @@ impl LogViewBase {
         // - We have previous computed data
         // - We're only adding logs (visible_count >= previous count)
         let can_do_incremental = self.last_computed_width == width
-            && self.filtered_log_indices.is_empty()
+            && self.active_filter.is_none()
+            && !self.filter_mode
             && !self.log_cumulative_rows.is_empty()
             && visible_count >= self.log_cumulative_rows.len();
 
-        let start_idx = if can_do_incremental {
-            self.log_cumulative_rows.len()
+        // All unmeasured blocks of one fetch form a single gap. In DESC
+        // mode the older suffix stays cached; shift its page offsets only.
+        let (start_idx, end_idx) = if can_do_incremental {
+            let missing = visible_count - self.log_cumulative_rows.len();
+            let end = if self.descending {
+                self.stream_insert_pos
+            } else {
+                visible_count
+            };
+            (end - missing, end)
         } else {
             self.log_cumulative_rows.clear();
-            0
+            (0, visible_count)
         };
 
         let mut max_width = if can_do_incremental {
@@ -1094,21 +1043,21 @@ impl LogViewBase {
         } else {
             0
         };
-        let mut cumulative = if can_do_incremental {
-            *self.log_cumulative_rows.last().unwrap()
-        } else {
-            0
-        };
+        let mut cumulative = self.log_to_display_row(start_idx);
 
-        let identifier_maps = self.get_identifier_maps();
+        let identifier_maps = self.maps.as_deref();
+        let mut rows = Vec::with_capacity(end_idx - start_idx);
 
         // Build cumulative row counts by computing styled strings on-demand
         // We compute them here just to count rows, then discard them (saves memory)
         // NOTE: a non-incremental pass (resize, wrap or filter toggle) re-reads
         // every entry from the store, i.e. the whole backing file.
-        for i in start_idx..visible_count {
+        for i in start_idx..end_idx {
+            if i % 128 == 0 {
+                ctx.check()?;
+            }
             let counts = self.with_visible_log(i, |log| {
-                let (styled, offsets) = self.render_log(log, identifier_maps.as_ref());
+                let (styled, offsets) = self.render_log(log, identifier_maps);
 
                 let mut row_count = 0;
                 let mut row_max_width = 0;
@@ -1126,10 +1075,11 @@ impl LogViewBase {
                 max_width = usize::max(max_width, row_max_width);
                 max_message_offset = usize::max(max_message_offset, message_offset);
                 cumulative += row_count;
-                self.log_cumulative_rows.push(cumulative);
             }
+            rows.push(cumulative);
         }
 
+        self.log_cumulative_rows.insert_rows(start_idx, rows);
         self.max_width = max_width;
         self.max_message_offset = max_message_offset;
         self.last_computed_width = width;
@@ -1153,12 +1103,12 @@ impl LogViewBase {
             (self.scroll.viewport_w, self.scroll.viewport_h),
         );
 
-        // Show the horizontal scrolling
-        self.needs_relayout = true;
+        self.needs_relayout = false;
+        Ok(())
     }
 
     fn update_content_size(&mut self) {
-        self.scroll.content_h = self.log_cumulative_rows.last().copied().unwrap_or(0);
+        self.scroll.content_h = self.log_cumulative_rows.total();
         let mut content_w = usize::max(self.max_width, self.scroll.viewport_w);
         // Extend the scrollable width so that the message column can reach
         // the left edge (see max_message_offset)
@@ -1196,10 +1146,18 @@ impl LogViewBase {
 
     // Write text content from the rendered rows directly to a writer, either
     // plain or with ANSI SGR escapes reproducing the styles
-    fn write_text<W: Write>(&self, writer: &mut W, ansi: bool) -> Result<()> {
+    fn write_text<W: Write>(
+        &self,
+        writer: &mut W,
+        ansi: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
         let visible_count = self.visible_log_count();
 
         for i in 0..visible_count {
+            if i % 256 == 0 {
+                anyhow::ensure!(!cancelled(), "Export cancelled");
+            }
             let result = self.with_visible_log(i, |log| -> Result<()> {
                 let styled = self.render_log(log, None).0;
 
@@ -1234,23 +1192,30 @@ impl LogViewBase {
 
     fn draw_content(&self, canvas: &mut Canvas<'_>, area: Rect) {
         let start_row = self.scroll.offset_y;
-        let end_row = start_row + area.height as usize;
-        let total_rows = self.log_cumulative_rows.last().copied().unwrap_or(0);
-
-        let identifier_maps = self.get_identifier_maps();
-
-        for display_row in start_row..end_row.min(total_rows) {
-            // Binary search to find which log this display row belongs to
-            if let Some((log_idx, row_within_log)) = self.display_row_to_log(display_row)
-                && let Some(styled) = self.with_visible_log(log_idx, |log| {
-                    self.render_log(log, identifier_maps.as_ref()).0
-                })
-                && let Some(row) =
-                    wrap_styled(&styled, self.last_computed_width).get(row_within_log)
+        let Some((mut index, mut skip)) = self.display_row_to_log(start_row) else {
+            return;
+        };
+        // A stack trace can fill the entire viewport. Format and wrap it
+        // once per frame, rather than once per physical screen line.
+        let mut y = area.y;
+        while y < area.bottom() && index < self.visible_log_count() {
+            let Some(styled) =
+                self.with_visible_log(index, |log| self.render_log(log, self.maps.as_deref()).0)
+            else {
+                break;
+            };
+            for row in wrap_styled(&styled, self.last_computed_width)
+                .iter()
+                .skip(skip)
             {
-                let y = area.y + (display_row - start_row) as u16;
                 self.print_row(canvas, area, y, row);
+                y += 1;
+                if y == area.bottom() {
+                    break;
+                }
             }
+            index += 1;
+            skip = 0;
         }
     }
 
@@ -1375,7 +1340,251 @@ impl LogViewBase {
     }
 }
 
+enum LogMessage {
+    Append(clickhouse_rs::Block, bool),
+    Finish,
+    Layout {
+        width: usize,
+        wrap: bool,
+    },
+    Filter {
+        identifiers: bool,
+        active: Option<FilterType>,
+    },
+    Search(SearchRequest),
+}
+
+impl ModelMessage for LogMessage {
+    type Key = std::mem::Discriminant<Self>;
+    fn key(&self) -> Option<Self::Key> {
+        match self {
+            Self::Append(..) | Self::Finish => None,
+            _ => Some(std::mem::discriminant(self)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LogTarget(ModelSender<LogModel>);
+
+impl LogTarget {
+    pub(crate) async fn append(&self, block: clickhouse_rs::Block, first: bool) -> bool {
+        self.0.send_async(LogMessage::Append(block, first)).await
+    }
+    pub(crate) fn finish(&self) {
+        self.0.send(LogMessage::Finish);
+    }
+}
+
+struct SearchRequest {
+    id: u64,
+    regex: Regex,
+    forward: bool,
+    offset: usize,
+    previous: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct SearchResult {
+    id: u64,
+    found: Option<(usize, usize, usize)>,
+}
+
+struct LogSnapshot {
+    content: LogContent,
+    search: Option<SearchResult>,
+}
+
+struct LogModel {
+    content: LogContent,
+    tail: DateTimeArc,
+    search: Option<SearchRequest>,
+    last_result: Option<SearchResult>,
+}
+
+impl Model for LogModel {
+    type Message = LogMessage;
+    type Snapshot = LogSnapshot;
+
+    fn update(&mut self, message: LogMessage, ctx: &ModelContext<'_>) -> Result<()> {
+        let content = &mut self.content;
+        match message {
+            LogMessage::Append(block, first) => {
+                let logs = decode_logs(block, ctx)?;
+                let latest = logs.iter().map(|log| log.event_time_microseconds).max();
+                let expected = content.logs.len() + logs.len();
+                content.push_logs(logs, first);
+                anyhow::ensure!(content.logs.len() == expected, "Could not write log block");
+                // Commit the cursor before acknowledging the block, not when
+                // the UI happens to display it (a refresh may already be due).
+                if let Some(latest) = latest {
+                    let mut tail = self.tail.lock().unwrap();
+                    *tail = (*tail).max(latest);
+                }
+            }
+            LogMessage::Finish => content.loading = false,
+            LogMessage::Layout { width, wrap } => {
+                content.scroll.viewport_w = width.max(1);
+                content.wrap = wrap;
+                content.needs_relayout = true;
+            }
+            LogMessage::Filter {
+                identifiers,
+                active,
+            } => {
+                content.filter_mode = identifiers;
+                content.active_filter = active;
+                content.maps = None;
+                content.filter_identifiers = Arc::default();
+                content.log_cumulative_rows.clear();
+                content.needs_relayout = true;
+            }
+            LogMessage::Search(request) => self.search = Some(request),
+        }
+        Ok(())
+    }
+
+    fn snapshot(&mut self, ctx: &ModelContext<'_>) -> Result<LogSnapshot> {
+        let content = &mut self.content;
+        if content.needs_relayout {
+            if content.filter_mode {
+                content.extract_identifiers(ctx)?;
+            }
+            content.apply_filter(ctx)?;
+            content.compute_rows(ctx)?;
+        }
+        if let Some(request) = &self.search {
+            content.scroll.offset_y = request.offset;
+            content.search_regex = Some(request.regex.clone());
+            content.matched_row = request.previous;
+            let found = content.search_in_direction(request.forward, ctx);
+            ctx.check()?;
+            self.last_result = Some(SearchResult {
+                id: request.id,
+                found: found.then(|| {
+                    (
+                        content.matched_row.unwrap(),
+                        content.matched_col.unwrap(),
+                        content.matched_len,
+                    )
+                }),
+            });
+            self.search = None;
+        }
+        Ok(LogSnapshot {
+            content: content.reader(),
+            search: self.last_result,
+        })
+    }
+}
+
+struct LogViewBase {
+    model: ModelHandle<LogModel>,
+    content: LogContent,
+    requested_wrap: bool,
+    requested_width: usize,
+    identifiers: bool,
+    search_id: u64,
+    sink: crate::tui::UiSink,
+}
+
+impl std::ops::Deref for LogViewBase {
+    type Target = LogContent;
+    fn deref(&self) -> &LogContent {
+        &self.content
+    }
+}
+impl std::ops::DerefMut for LogViewBase {
+    fn deref_mut(&mut self) -> &mut LogContent {
+        &mut self.content
+    }
+}
+
+impl LogViewBase {
+    fn layout(&mut self, width: usize) {
+        self.requested_width = width;
+        self.model.send(LogMessage::Layout {
+            width,
+            wrap: self.requested_wrap,
+        });
+    }
+    fn filter(&mut self, identifiers: bool, active: Option<FilterType>) {
+        self.identifiers = identifiers;
+        self.model.send(LogMessage::Filter {
+            identifiers,
+            active,
+        });
+    }
+    fn search(&mut self, forward: bool) {
+        let Some(regex) = self.search_regex.clone() else {
+            return;
+        };
+        self.search_id += 1;
+        self.model.send(LogMessage::Search(SearchRequest {
+            id: self.search_id,
+            regex,
+            forward,
+            offset: self.scroll.offset_y,
+            previous: self.matched_row,
+        }));
+    }
+}
+
+impl Drop for LogViewBase {
+    fn drop(&mut self) {
+        let content = std::mem::take(&mut self.content);
+        crate::model::background(move || drop(content));
+    }
+}
+
 impl Component for LogViewBase {
+    fn sync(&mut self) -> bool {
+        let Some(LogSnapshot {
+            mut content,
+            search,
+        }) = self.model.take_changed()
+        else {
+            return false;
+        };
+        // The user can scroll while a snapshot is being prepared. Anchor to
+        // the viewport at publication, never the offset at submission time.
+        content.scroll = self.scroll.clone();
+        content.last_area = self.last_area;
+        content.search_regex = self.search_regex.clone();
+        if content.last_computed_width == self.last_computed_width {
+            content.matched_row = self.matched_row;
+            content.matched_col = self.matched_col;
+            content.matched_len = self.matched_len;
+        }
+        let added = content.logs.len().saturating_sub(self.logs.len());
+        if content.descending && added > 0 && self.scroll.offset_y > 0 {
+            let prefix = content.stream_insert_pos.saturating_sub(added);
+            let insertion = self.log_to_display_row(prefix);
+            if insertion <= self.scroll.offset_y {
+                let new_rows = content.log_cumulative_rows.total();
+                content.scroll.offset_y += new_rows.saturating_sub(self.scroll.content_h);
+            }
+        }
+        if let Some(result) = search
+            && result.id == self.search_id
+        {
+            self.search_id += 1;
+            if let Some((row, col, len)) = result.found {
+                content.matched_row = Some(row);
+                content.matched_col = Some(col);
+                content.matched_len = len;
+            } else {
+                let _ = self.sink.send(Box::new(|app| {
+                    app.add_layer(Dialog::info("Pattern not found"))
+                }));
+            }
+        }
+        content.update_content_size();
+        let old = std::mem::replace(&mut self.content, content);
+        crate::model::background(move || drop(old));
+        true
+    }
+
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, _focused: bool) {
         self.last_area = area;
         // The rightmost column is reserved for the vertical scrollbar, the
@@ -1388,9 +1597,8 @@ impl Component for LogViewBase {
         };
         self.scroll.scroll_x = !self.wrap;
 
-        if self.needs_relayout || self.wrap_width() != self.last_computed_width {
-            self.compute_rows();
-            self.needs_relayout = false;
+        if self.requested_width != self.scroll.viewport_w && self.requested_wrap {
+            self.layout(self.scroll.viewport_w);
         }
         self.update_content_size();
         self.scroll.adjust();
@@ -1468,6 +1676,7 @@ impl Component for LogViewBase {
             _ => return EventResult::Ignored,
         }
         self.scroll.strategy = ScrollStrategy::KeepRow;
+        self.search_id += 1;
         EventResult::consumed()
     }
 
@@ -1478,10 +1687,14 @@ impl Component for LogViewBase {
 
 fn show_options(app: &mut App) {
     show_bottom_prompt(app, "-", |app: &mut App, text: &str| {
-        let status = app.call_on_name("logs", |base: &mut LogViewBase| {
-            let status = base.set_options(text);
-            base.compute_rows();
-            return status;
+        let status = app.call_on_name("logs", |base: &mut LogViewBase| match text {
+            "" => Ok(()),
+            "S" => {
+                base.requested_wrap = !base.requested_wrap;
+                base.layout(base.scroll.viewport_w);
+                Ok(())
+            }
+            _ => Err(Error::msg(format!("Invalid options: {text}"))),
         });
         app.pop_layer();
         if let Some(Err(err)) = status {
@@ -1500,18 +1713,14 @@ fn search_prompt_impl(app: &mut App, forward: bool) {
                 return;
             }
         };
-        let found = app.call_on_name("logs", |base: &mut LogViewBase| {
+        app.call_on_name("logs", |base: &mut LogViewBase| {
             base.search_regex = Some(re);
             base.matched_row = None;
             base.matched_col = None;
             base.matched_len = 0;
-            base.search_direction_forward = forward;
-            base.update_search()
+            base.search(forward);
         });
         app.pop_layer();
-        if let Some(false) = found {
-            app.add_layer(Dialog::info("Pattern not found"));
-        }
     });
 }
 
@@ -1534,23 +1743,23 @@ fn save_file_impl(app: &mut App) {
         return;
     }
 
-    let result = app.call_on_name("logs", |base: &mut LogViewBase| -> Result<()> {
-        let mut file = fs::File::create(&file_path)?;
-        base.write_text(&mut file, /* ansi= */ false)?;
-        Ok(())
+    let Some(content) = app.call_on_name("logs", |base: &mut LogViewBase| base.reader()) else {
+        app.add_layer(Dialog::info("Error: Could not access log content"));
+        return;
+    };
+    let sink = app.cb_sink().clone();
+    crate::model::background(move || {
+        let save = || -> Result<()> {
+            let mut file = std::io::BufWriter::new(fs::File::create(&file_path)?);
+            content.write_text(&mut file, false, || false)?;
+            Ok(file.flush()?)
+        };
+        let message = match save() {
+            Ok(()) => format!("Logs saved to: {file_path}"),
+            Err(error) => format!("Error saving file: {error}"),
+        };
+        let _ = sink.send(Box::new(move |app| app.add_layer(Dialog::info(message))));
     });
-
-    match result {
-        Some(Ok(_)) => {
-            app.add_layer(Dialog::info(format!("Logs saved to: {}", file_path)));
-        }
-        Some(Err(err)) => {
-            app.add_layer(Dialog::info(format!("Error saving file: {}", err)));
-        }
-        None => {
-            app.add_layer(Dialog::info("Error: Could not access log content"));
-        }
-    }
 }
 
 fn show_save_prompt(app: &mut App) {
@@ -1580,35 +1789,42 @@ fn show_share_prompt(app: &mut App) {
         let context = context.clone();
         app.pop_layer();
 
-        let content = app.call_on_name("logs", |base: &mut LogViewBase| -> Result<String> {
-            let mut buffer = Vec::new();
-            base.write_text(&mut buffer, /* ansi= */ true)?;
-            Ok(String::from_utf8(buffer)?)
-        });
-
-        let content = match content {
-            Some(Ok(c)) => c,
-            Some(Err(e)) => {
-                app.add_layer(Dialog::info(format!("Error reading logs: {}", e)));
-                return;
-            }
-            None => {
-                app.add_layer(Dialog::info("Error: Could not access log content"));
-                return;
-            }
+        let Some(content) = app.call_on_name("logs", |base: &mut LogViewBase| base.reader()) else {
+            app.add_layer(Dialog::info("Error: Could not access log content"));
+            return;
         };
-
-        if content.trim().is_empty() {
+        if content.visible_log_count() == 0 {
             app.add_layer(Dialog::info("No logs to share"));
             return;
         }
 
         let owner = context.lock().unwrap().worker.event_owner();
-        context.lock().unwrap().worker.send_owned(
-            &owner,
-            true,
-            WorkerEvent::ShareLogs(content.into()),
-        );
+        let request = Arc::downgrade(&owner);
+        let sink = app.cb_sink().clone();
+        crate::model::background(move || {
+            let mut buffer = Vec::new();
+            let result = content
+                .write_text(&mut buffer, true, || request.strong_count() == 0)
+                .and_then(|_| Ok(String::from_utf8(buffer)?));
+            let Some(owner) = request.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(text) => context.lock().unwrap().worker.send_owned(
+                    &owner,
+                    true,
+                    WorkerEvent::ShareLogs(text.into()),
+                ),
+                Err(error) => {
+                    let _ = sink.send(Box::new(move |app| {
+                        if request.upgrade().is_some() {
+                            app.remove_layer_by_name("uploading_logs");
+                            app.add_layer(Dialog::info(format!("Error reading logs: {error}")));
+                        }
+                    }));
+                }
+            }
+        });
 
         // The dialog holds the upload's EventOwner (captured by the
         // Cancel callback): dropping the layer on any dismissal path
@@ -1632,19 +1848,11 @@ fn show_share_prompt(app: &mut App) {
 
 fn toggle_filter_mode_and_prompt(app: &mut App) {
     app.call_on_name("logs", |base: &mut LogViewBase| {
-        if base.filter_mode {
-            base.filter_mode = false;
-            base.active_filter = None;
-            base.rebuild_content_normal();
-        } else {
-            base.filter_mode = true;
-            base.extract_identifiers();
-            base.rebuild_content_with_highlights();
-        }
+        base.filter(!base.identifiers, None);
     });
 
     let should_show_prompt = app
-        .call_on_name("logs", |base: &mut LogViewBase| base.filter_mode)
+        .call_on_name("logs", |base: &mut LogViewBase| base.identifiers)
         .unwrap_or(false);
 
     if should_show_prompt {
@@ -1654,18 +1862,14 @@ fn toggle_filter_mode_and_prompt(app: &mut App) {
 
             if identifier.is_empty() {
                 app.call_on_name("logs", |base: &mut LogViewBase| {
-                    base.filter_mode = false;
-                    base.active_filter = None;
-                    base.rebuild_content_normal();
+                    base.filter(false, None);
                 });
                 return;
             }
 
             let filter_result = app.call_on_name("logs", |base: &mut LogViewBase| {
                 if let Some(filter_type) = base.filter_identifiers.get(&identifier) {
-                    base.filter_mode = false;
-                    base.active_filter = Some(filter_type.clone());
-                    base.apply_filter();
+                    base.filter(false, Some(filter_type.clone()));
                     Ok(())
                 } else {
                     Err(format!("Unknown identifier: {}", identifier))
@@ -1685,10 +1889,8 @@ fn show_filtered_logs_popup(app: &mut App) {
 
     // Ensure filter mode is active and identifiers are extracted
     app.call_on_name("logs", |base: &mut LogViewBase| {
-        if !base.filter_mode {
-            base.filter_mode = true;
-            base.extract_identifiers();
-            base.rebuild_content_with_highlights();
+        if !base.identifiers {
+            base.filter(true, None);
         }
     });
 
@@ -1720,8 +1922,9 @@ fn show_filtered_logs_popup(app: &mut App) {
 
         // Get the filter type for this identifier
         let filter_info = app.call_on_name("logs", |base: &mut LogViewBase| {
-            base.filter_mode = false;
-            base.filter_identifiers.get(&identifier).cloned()
+            let selected = base.filter_identifiers.get(&identifier).cloned();
+            base.filter(false, None);
+            selected
         });
 
         let Some(Some(filter_type)) = filter_info else {
@@ -1809,14 +2012,16 @@ pub struct LogView {
 }
 
 impl LogView {
-    pub fn new(
+    pub(crate) fn new(
+        sink: crate::tui::UiSink,
+        tail: DateTimeArc,
         cluster: bool,
         wrap: bool,
         no_strip_hostname_suffix: bool,
         descending: bool,
         align_columns: bool,
-    ) -> Self {
-        let mut v = LogViewBase {
+    ) -> (Self, LogTarget) {
+        let mut v = LogContent {
             needs_relayout: true,
             cluster,
             wrap,
@@ -1833,17 +2038,41 @@ impl LogView {
             ScrollStrategy::StickToBottom
         };
         v.scroll.scroll_x = !wrap;
+        let mut content = v.reader();
+        content.scroll = v.scroll.clone();
+        // Use a reasonable provisional width if a fetch beats the first frame.
+        v.scroll.viewport_w = 120;
+        let model = sink.model(LogModel {
+            content: v,
+            tail,
+            search: None,
+            last_result: None,
+        });
+        let target = LogTarget(model.sender());
+        let v = LogViewBase {
+            model,
+            content,
+            requested_wrap: wrap,
+            requested_width: 120,
+            identifiers: false,
+            search_id: 0,
+            sink,
+        };
         // NOTE: we cannot pass mutable ref to view in search_prompt callback, sigh.
         let v = v.with_name("logs");
 
         fn scroll(v: &mut NamedView<LogViewBase>, e: &Event) -> Option<EventResult> {
             let base = v.get_mut();
+            // A manual movement supersedes a still-running search: never
+            // jump back to its match after the user has left the position.
+            base.search_id += 1;
             base.matched_row = None;
             return Some(base.scroll_on_event(e));
         }
 
         fn pin_to_tail(v: &mut NamedView<LogViewBase>) -> Option<EventResult> {
             let base = v.get_mut();
+            base.search_id += 1;
             base.matched_row = None;
             base.scroll.strategy = ScrollStrategy::StickToBottom;
             base.scroll.adjust();
@@ -1882,25 +2111,13 @@ impl LogView {
             })
             .on_event_inner('n', |v, _| {
                 let base = v.get_mut();
-                base.search_direction_forward = true;
-                if base.update_search_forward() {
-                    return Some(EventResult::consumed());
-                } else {
-                    return Some(EventResult::with_cb(|app| {
-                        app.add_layer(Dialog::info("Pattern not found"));
-                    }));
-                }
+                base.search(true);
+                Some(EventResult::consumed())
             })
             .on_event_inner('N', |v, _| {
                 let base = v.get_mut();
-                base.search_direction_forward = false;
-                if base.update_search_reverse() {
-                    return Some(EventResult::consumed());
-                } else {
-                    return Some(EventResult::with_cb(|app| {
-                        app.add_layer(Dialog::info("Pattern not found"));
-                    }));
-                }
+                base.search(false);
+                Some(EventResult::consumed())
             })
             .on_event_inner('s', |_, _| Some(EventResult::with_cb(show_save_prompt)))
             .on_event_inner('S', |_, _| Some(EventResult::with_cb(show_share_prompt)))
@@ -1912,18 +2129,7 @@ impl LogView {
             });
 
         let log_view = LogView { inner_view: v };
-        return log_view;
-    }
-
-    pub fn push_logs(&mut self, logs: Vec<LogEntry>, new_batch: bool) {
-        self.inner_view
-            .get_inner_mut()
-            .get_mut()
-            .push_logs(logs, new_batch);
-    }
-
-    pub fn finish_loading(&mut self) {
-        self.inner_view.get_inner_mut().get_mut().loading = false;
+        (log_view, target)
     }
 }
 
@@ -1951,5 +2157,87 @@ impl Component for LogView {
 
     fn focus_name(&mut self, name: &str) -> bool {
         self.inner_view.focus_name(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: u64) -> LogEntry {
+        LogEntry {
+            host_name: "node".into(),
+            event_time_microseconds: chrono::Local::now(),
+            query_id: None,
+            logger_name: None,
+            level: "Info".into(),
+            thread_id: id,
+            message: format!("message {id}\n{}", "x".repeat(id as usize * 7)),
+        }
+    }
+
+    #[test]
+    fn snapshots_keep_stream_order_and_independent_wrapping() {
+        let ctx = ModelContext::for_test();
+        let mut model = LogModel {
+            content: LogContent {
+                descending: true,
+                ..Default::default()
+            },
+            tail: Arc::new(std::sync::Mutex::new(chrono::Local::now())),
+            search: None,
+            last_result: None,
+        };
+        model.content.push_logs(vec![entry(2), entry(1)], true);
+        let old = model.snapshot(&ctx).unwrap().content;
+        model.content.push_logs(vec![entry(4)], true);
+        let interim = model.snapshot(&ctx).unwrap().content;
+        model.content.push_logs(vec![entry(3)], false);
+        let merged = model.snapshot(&ctx).unwrap().content;
+        assert_eq!(
+            interim.log_to_display_row(2),
+            old.log_to_display_row(1) + interim.log_to_display_row(1)
+        );
+        assert_eq!(
+            merged.log_to_display_row(3),
+            old.log_to_display_row(1) + merged.log_to_display_row(2)
+        );
+        for i in 0..4 {
+            let row = merged.log_to_display_row(i);
+            assert_eq!(merged.display_row_to_log(row), Some((i, 0)));
+        }
+        model
+            .update(
+                LogMessage::Layout {
+                    width: 20,
+                    wrap: true,
+                },
+                &ctx,
+            )
+            .unwrap();
+        let current = model.snapshot(&ctx).unwrap().content;
+        assert_eq!(old.visible_log_count(), 2);
+        assert_eq!(old.with_visible_log(0, |e| e.thread_id), Some(2));
+        assert_eq!(current.visible_log_count(), 4);
+        for i in 0..4 {
+            let row = current.log_to_display_row(i);
+            assert_eq!(current.display_row_to_log(row), Some((i, 0)));
+            assert_eq!(
+                current.with_visible_log(i, |e| e.thread_id),
+                Some(4 - i as u64)
+            );
+        }
+        assert!(current.log_to_display_row(1) > old.log_to_display_row(1));
+        model
+            .update(
+                LogMessage::Filter {
+                    identifiers: false,
+                    active: Some(FilterType::Level("Error".into())),
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(model.snapshot(&ctx).unwrap().content.visible_log_count(), 0);
+        assert_eq!(current.visible_log_count(), 4);
     }
 }

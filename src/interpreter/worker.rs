@@ -20,16 +20,14 @@ use clickhouse_rs::Block;
 use clickhouse_rs::errors::Error as ClickHouseError;
 use clickhouse_rs::types::Progress;
 
-use crate::tui::views::queries_view::QueriesView;
 use crate::tui::views::query_view::QueryView;
-use crate::tui::views::sql_query_view::SQLQueryView;
 use crate::tui::views::summary_view::SummaryView;
 use crate::tui::views::text_log_view::TextLogView;
 use crate::tui::{
     App, Dialog, DummyView, Event as UiEvent, LinearLayout, NamedView, Navigation, OnEventView,
     Resizable, Scrollable, TextView, UiSink,
 };
-use futures::channel::{mpsc, oneshot};
+use futures::channel::mpsc;
 use futures::future::{AbortHandle, Abortable, Aborted, LocalBoxFuture};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, SinkExt, StreamExt};
@@ -99,15 +97,38 @@ pub enum FlamegraphSource {
     Jemalloc,
 }
 
+/// A request name is only a scheduling key. Delivery goes straight to the
+/// originating model's weak sender, even if a pane name has been reused.
+#[derive(Clone)]
+pub struct BlockTarget {
+    name: Arc<str>,
+    deliver: Arc<dyn Fn(Columns) + Send + Sync>,
+}
+
+impl BlockTarget {
+    pub fn new(name: Arc<str>, deliver: impl Fn(Columns) + Send + Sync + 'static) -> Self {
+        Self {
+            name,
+            deliver: Arc::new(deliver),
+        }
+    }
+}
+
+impl std::fmt::Debug for BlockTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.name.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     // [view_name, filter, limit]
-    ProcessList(Arc<str>, QueriesFilter, u64),
+    ProcessList(BlockTarget, QueriesFilter, u64),
     /// Refresh of the profile events popup: (query_id)
     QueryProfileEvents(String),
     // [view_name, filter, start, end, limit]
     SlowQueryLog(
-        Arc<str>,
+        BlockTarget,
         QueriesFilter,
         RelativeDateTime,
         RelativeDateTime,
@@ -115,14 +136,18 @@ pub enum Event {
     ),
     // [view_name, filter, start, end, limit]
     LastQueryLog(
-        Arc<str>,
+        BlockTarget,
         QueriesFilter,
         RelativeDateTime,
         RelativeDateTime,
         u64,
     ),
     // (view_name, args)
-    TextLog(Arc<str>, TextLogArguments),
+    TextLog(
+        Arc<str>,
+        crate::tui::views::log_view::LogTarget,
+        TextLogArguments,
+    ),
     // [type, start, end, target pane slot (a view named like this shows the
     // result; None - the ad-hoc "flamelens" slot)]
     ServerFlameGraph(
@@ -185,7 +210,7 @@ pub enum Event {
     },
     // (view_name, query); the name is Arc<str> since dialog views get
     // per-filter generated names (not 'static)
-    SQLQuery(Arc<str>, String),
+    SQLQuery(BlockTarget, String),
     // (title, query returning (bucket UInt32, value Float64), number of buckets, time range label)
     ShowChart(String, String, u32, String),
     // (log_name, database, table, start, end)
@@ -218,10 +243,10 @@ impl Event {
         match self {
             // Per-view keys: views in several panes update concurrently,
             // one shared capacity-1 channel would drop their updates.
-            Event::ProcessList(view_name, ..) => format!("ProcessList({})", view_name),
+            Event::ProcessList(target, ..) => format!("ProcessList({})", target.name),
             Event::QueryProfileEvents(..) => "QueryProfileEvents".to_string(),
-            Event::SlowQueryLog(view_name, ..) => format!("SlowQueryLog({})", view_name),
-            Event::LastQueryLog(view_name, ..) => format!("LastQueryLog({})", view_name),
+            Event::SlowQueryLog(target, ..) => format!("SlowQueryLog({})", target.name),
+            Event::LastQueryLog(target, ..) => format!("LastQueryLog({})", target.name),
             Event::TextLog(view_name, ..) => format!("TextLog({})", view_name),
             // Per-target-pane keys for the same reason (a layout can hold
             // several flamegraph panes); None = the ad-hoc "flamelens" slot
@@ -255,7 +280,7 @@ impl Event {
             Event::ExplainPlanIndexes(..) => "ExplainPlanIndexes".to_string(),
             Event::ShowCreateTable(..) => "ShowCreateTable".to_string(),
             Event::LoadTableCatalog { .. } => "LoadTableCatalog".to_string(),
-            Event::SQLQuery(view_name, _query) => format!("SQLQuery({})", view_name),
+            Event::SQLQuery(target, _query) => format!("SQLQuery({})", target.name),
             Event::ShowChart(title, ..) => format!("ShowChart({})", title),
             Event::BackgroundSchedulePoolLogs(..) => "BackgroundSchedulePoolLogs".to_string(),
             Event::TableParts(..) => "TableParts".to_string(),
@@ -834,28 +859,26 @@ async fn fetch_flamegraph(
 async fn render_flamegraph(
     cb_sink: UiSink,
     title: String,
-    data: String,
+    block: Columns,
     source: Option<FlamegraphSource>,
     live: bool,
     target: Option<Arc<str>>,
 ) -> Result<()> {
+    let label = title.clone();
+    let graph = crate::model::compute(move || {
+        let data = flamegraph::block_to_folded(&block);
+        if live {
+            // Empty data is fine here: the updates will fill it in.
+            Ok(flamegraph::new_live_app(label, data))
+        } else {
+            flamegraph::new_app(label, data).map_err(|e| e.to_string())
+        }
+    })
+    .await?;
     cb_sink
-        .send(Box::new(move |app: &mut App| {
-            if live {
-                // Empty data is fine here: the updates will fill it in
-                app.show_flamelens(
-                    flamegraph::new_live_app(title.clone(), data),
-                    source,
-                    title,
-                    true,
-                    target,
-                );
-            } else {
-                match flamegraph::new_app(title.clone(), data) {
-                    Ok(fl) => app.show_flamelens(fl, source, title, false, target),
-                    Err(err) => app.add_layer(Dialog::info(err.to_string())),
-                }
-            }
+        .send(Box::new(move |app: &mut App| match graph {
+            Ok(fl) => app.show_flamelens(fl, source, title, live, target),
+            Err(error) => app.add_layer(Dialog::info(error)),
         }))
         .map_err(|_| anyhow!("Cannot send message to UI"))?;
     return Ok(());
@@ -1292,20 +1315,11 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
     let selected_host = context.lock().unwrap().selected_host.clone();
 
     match event {
-        Event::ProcessList(view_name, filter, limit) => {
+        Event::ProcessList(target, filter, limit) => {
             let block = clickhouse
                 .get_processlist(filter, limit, selected_host.as_ref())
                 .await?;
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    app.call_on_name_or_render_error(
-                        &view_name,
-                        move |view: &mut OnEventView<QueriesView>| {
-                            return view.get_inner_mut().update(block);
-                        },
-                    );
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            (target.deliver)(block);
         }
         Event::QueryProfileEvents(query_id) => {
             let block = clickhouse.get_process(&query_id).await?;
@@ -1320,73 +1334,31 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
         }
-        Event::SlowQueryLog(view_name, filter, start, end, limit) => {
+        Event::SlowQueryLog(target, filter, start, end, limit) => {
             let block = clickhouse
                 .get_slow_query_log(&filter, start, end, limit, selected_host.as_ref())
                 .await?;
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    app.call_on_name_or_render_error(
-                        &view_name,
-                        move |view: &mut OnEventView<QueriesView>| {
-                            return view.get_inner_mut().update(block);
-                        },
-                    );
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            (target.deliver)(block);
         }
-        Event::LastQueryLog(view_name, filter, start, end, limit) => {
+        Event::LastQueryLog(target, filter, start, end, limit) => {
             let block = clickhouse
                 .get_last_query_log(&filter, start, end, limit, selected_host.as_ref())
                 .await?;
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    app.call_on_name_or_render_error(
-                        &view_name,
-                        move |view: &mut OnEventView<QueriesView>| {
-                            return view.get_inner_mut().update(block);
-                        },
-                    );
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            (target.deliver)(block);
         }
-        Event::TextLog(view_name, args) => {
+        Event::TextLog(_, target, args) => {
             let mut new_batch = true;
             let result = clickhouse
                 .get_query_logs(&args, async |block| {
-                    let is_new_batch = std::mem::take(&mut new_batch);
-                    let (ack_tx, ack_rx) = oneshot::channel::<bool>();
-                    let view_name = view_name.clone();
-                    let sent = cb_sink.send(Box::new(move |app: &mut App| {
-                        let ret = app.call_on_name(&view_name, move |view: &mut TextLogView| {
-                            view.update(block, is_new_batch)
-                        });
-                        let ok = match ret {
-                            Some(Ok(())) => true,
-                            Some(Err(err)) => {
-                                app.add_layer(Dialog::info(err.to_string()));
-                                false
-                            }
-                            // The view is gone, stop the fetch
-                            None => false,
-                        };
-                        ack_tx.send(ok).ok();
-                    }));
-                    // cb_sink is unbounded: wait for the UI to consume the block
-                    // before pulling the next one, otherwise the whole result
-                    // could pile up in the UI channel anyway.
-                    sent.is_ok() && ack_rx.await.unwrap_or(false)
+                    if block.row_count() == 0 {
+                        return true;
+                    }
+                    target.append(block, std::mem::take(&mut new_batch)).await
                 })
                 .await;
             // Even a failed fetch ends the loading state
             // (the error will be reported separately)
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    app.call_on_name(&view_name, |view: &mut TextLogView| {
-                        view.finish_loading();
-                    });
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            target.finish();
             result?;
         }
         Event::ServerFlameGraph(trace_type, start, end, target) => {
@@ -1402,15 +1374,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             };
             let flamegraph_block =
                 fetch_flamegraph(&clickhouse, &source, selected_host.as_ref()).await?;
-            render_flamegraph(
-                cb_sink,
-                title,
-                flamegraph::block_to_folded(&flamegraph_block),
-                Some(source),
-                live,
-                target,
-            )
-            .await?;
+            render_flamegraph(cb_sink, title, flamegraph_block, Some(source), live, target).await?;
             *need_clear = true;
         }
         Event::JemallocFlameGraph(target) => {
@@ -1420,7 +1384,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             render_flamegraph(
                 cb_sink,
                 "ClickHouse Server jemalloc".to_string(),
-                flamegraph::block_to_folded(&flamegraph_block),
+                flamegraph_block,
                 Some(source),
                 true,
                 target,
@@ -1441,15 +1405,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             };
             let flamegraph_block =
                 fetch_flamegraph(&clickhouse, &source, selected_host.as_ref()).await?;
-            render_flamegraph(
-                cb_sink,
-                title,
-                flamegraph::block_to_folded(&flamegraph_block),
-                Some(source),
-                live,
-                None,
-            )
-            .await?;
+            render_flamegraph(cb_sink, title, flamegraph_block, Some(source), live, None).await?;
             *need_clear = true;
         }
         Event::QueryFlameGraphDiff(trace_type, start, end, query_ids_a, query_ids_b) => {
@@ -1470,16 +1426,18 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                     selected_host.as_ref(),
                 ),
             )?;
-            let before = flamegraph::block_to_folded(&block_a);
-            let after = flamegraph::block_to_folded(&block_b);
+            let graph = crate::model::compute(move || {
+                let before = flamegraph::block_to_folded(&block_a);
+                let after = flamegraph::block_to_folded(&block_b);
+                flamegraph::new_diff_app(title, before, after).map_err(|e| e.to_string())
+            })
+            .await?;
             cb_sink
-                .send(Box::new(
-                    move |app: &mut App| match flamegraph::new_diff_app(title, before, after) {
-                        // No source -> the 'S' share shortcut is a no-op here.
-                        Ok(fl) => app.show_flamelens(fl, None, String::new(), false, None),
-                        Err(err) => app.add_layer(Dialog::info(err.to_string())),
-                    },
-                ))
+                .send(Box::new(move |app: &mut App| match graph {
+                    // No source -> the 'S' share shortcut is a no-op here.
+                    Ok(fl) => app.show_flamelens(fl, None, String::new(), false, None),
+                    Err(err) => app.add_layer(Dialog::info(err.to_string())),
+                }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
             *need_clear = true;
         }
@@ -1495,7 +1453,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             render_flamegraph(
                 cb_sink,
                 title.to_string(),
-                flamegraph::block_to_folded(&flamegraph_block),
+                flamegraph_block,
                 Some(source),
                 true,
                 target,
@@ -1506,7 +1464,9 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
         Event::ShareFlameGraph(source, title, slot) => {
             let flamegraph_block =
                 fetch_flamegraph(&clickhouse, &source, selected_host.as_ref()).await?;
-            let data = flamegraph::block_to_folded(&flamegraph_block);
+            let data =
+                crate::model::compute(move || flamegraph::block_to_folded(&flamegraph_block))
+                    .await?;
             let result = flamegraph::share(title, data, &pastila, |message| {
                 update_statusbar(&cb_sink, message)
             })
@@ -1546,12 +1506,17 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             let tic = Instant::now();
             let flamegraph_block =
                 fetch_flamegraph(&clickhouse, &source, selected_host.as_ref()).await?;
-            let folded = flamegraph::block_to_folded(&flamegraph_block);
+            let parsed = crate::model::compute(move || {
+                let folded = flamegraph::block_to_folded(&flamegraph_block);
+                (!folded.trim().is_empty())
+                    .then(|| flamelens::flame::FlameGraph::from_string(folded, true))
+            })
+            .await?;
             // An empty result (e.g. trace_log not flushed yet, or the
             // stack_trace query finished) keeps the current graph on screen
-            if !folded.trim().is_empty() {
+            if let Some(flamegraph) = parsed {
                 *slot.0.lock().unwrap() = Some(flamelens::app::ParsedFlameGraph {
-                    flamegraph: flamelens::flame::FlameGraph::from_string(folded, true),
+                    flamegraph,
                     elapsed: tic.elapsed(),
                 });
             }
@@ -1595,7 +1560,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 .explain_syntax(database.as_str(), query.as_str(), &settings)
                 .await?
                 .join("\n");
-            let query = highlight_sql(&query);
+            let query = crate::model::compute(move || highlight_sql(&query)).await?;
             cb_sink
                 .send(Box::new(move |app: &mut App| {
                     app.add_layer(
@@ -1687,7 +1652,8 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             let create_statement = clickhouse
                 .show_create_table(database.as_str(), table.as_str())
                 .await?;
-            let create_statement = highlight_sql(&create_statement);
+            let create_statement =
+                crate::model::compute(move || highlight_sql(&create_statement)).await?;
             let title = format!("CREATE TABLE {}.{}", database, table);
             cb_sink
                 .send(Box::new(move |app: &mut App| {
@@ -1766,24 +1732,9 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 }
             }
         }
-        Event::SQLQuery(view_name, query) => {
+        Event::SQLQuery(target, query) => {
             let block = clickhouse.execute(query.as_str()).await?;
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    log::trace!(
-                        "Updating {} (with block of {} rows)",
-                        view_name,
-                        block.row_count()
-                    );
-                    // TODO: update specific view (can we accept type somehow in the enum?)
-                    app.call_on_name_or_render_error(
-                        &view_name,
-                        move |view: &mut OnEventView<SQLQueryView>| {
-                            return view.get_inner_mut().update(block);
-                        },
-                    );
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            (target.deliver)(block);
         }
         Event::ShowChart(title, query, buckets, range_label) => {
             let block = clickhouse.execute(query.as_str()).await?;

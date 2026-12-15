@@ -18,7 +18,6 @@ pub type DateTimeArc = Arc<Mutex<DateTime64>>;
 
 pub struct TextLogView {
     inner_view: LogView,
-    last_event_time_microseconds: DateTimeArc,
 
     #[allow(unused)]
     bg_runner: Option<BackgroundRunner>,
@@ -65,6 +64,15 @@ impl TextLogView {
         };
 
         let event_owner = context.lock().unwrap().worker.event_owner();
+        let (inner_view, target) = LogView::new(
+            context.lock().unwrap().ui_sink.clone(),
+            last_event_time_microseconds.clone(),
+            is_cluster,
+            wrap,
+            no_strip_hostname_suffix,
+            descending,
+            align_columns,
+        );
 
         let mut bg_runner = None;
         // A view is query-scoped when it filters by explicit ids or by an id
@@ -89,6 +97,7 @@ impl TextLogView {
                 true,
                 WorkerEvent::TextLog(
                     view_name,
+                    target,
                     TextLogArguments {
                         query_ids,
                         query_ids_subquery,
@@ -127,6 +136,7 @@ impl TextLogView {
                 let max_level = max_level.clone();
                 let end = end.clone();
                 let start = update_last_event_time_microseconds.clone();
+                let target = target.clone();
                 update_callback_context
                     .lock()
                     .unwrap()
@@ -134,6 +144,7 @@ impl TextLogView {
                     .send_owned_with(&update_callback_event_owner, effective_force, move || {
                         WorkerEvent::TextLog(
                             view_name.clone(),
+                            target.clone(),
                             TextLogArguments {
                                 query_ids: query_ids.clone(),
                                 query_ids_subquery: query_ids_subquery.clone(),
@@ -163,53 +174,37 @@ impl TextLogView {
         }
 
         TextLogView {
-            inner_view: LogView::new(
-                is_cluster,
-                wrap,
-                no_strip_hostname_suffix,
-                descending,
-                align_columns,
-            ),
-            last_event_time_microseconds,
+            inner_view,
             bg_runner,
             event_owner,
         }
     }
+}
 
-    /// Called once per streamed block; `new_batch` marks the first block of a
-    /// fetch (needed for correct insertion order in descending mode).
-    pub fn update(&mut self, logs_block: clickhouse_rs::Block, new_batch: bool) -> Result<()> {
-        let mut last_event_time_microseconds = self.last_event_time_microseconds.lock().unwrap();
-
-        let mut logs = Vec::<LogEntry>::new();
-        for i in 0..logs_block.row_count() {
-            let log_entry = LogEntry {
-                host_name: logs_block.get::<_, _>(i, "host_name")?,
-                event_time_microseconds: logs_block
-                    .get::<DateTime<Tz>, _>(i, "event_time_microseconds")?
-                    .with_timezone(&Local),
-                thread_id: logs_block.get::<_, _>(i, "thread_id")?,
-                level: column_as_string(&logs_block, i, "level")?,
-                message: logs_block.get::<_, _>(i, "message")?,
-                query_id: logs_block.get::<_, _>(i, "query_id").ok(),
-                logger_name: logs_block.get::<_, _>(i, "logger_name").ok(),
-            };
-
-            if *last_event_time_microseconds < log_entry.event_time_microseconds {
-                *last_event_time_microseconds = log_entry.event_time_microseconds;
-            }
-
-            logs.push(log_entry);
+pub(super) fn decode_logs(
+    logs_block: clickhouse_rs::Block,
+    ctx: &crate::model::ModelContext<'_>,
+) -> Result<Vec<LogEntry>> {
+    let mut logs = Vec::with_capacity(logs_block.row_count());
+    for i in 0..logs_block.row_count() {
+        if i % 256 == 0 {
+            ctx.check()?;
         }
+        let log_entry = LogEntry {
+            host_name: logs_block.get::<_, _>(i, "host_name")?,
+            event_time_microseconds: logs_block
+                .get::<DateTime<Tz>, _>(i, "event_time_microseconds")?
+                .with_timezone(&Local),
+            thread_id: logs_block.get::<_, _>(i, "thread_id")?,
+            level: column_as_string(&logs_block, i, "level")?,
+            message: logs_block.get::<_, _>(i, "message")?,
+            query_id: logs_block.get::<_, _>(i, "query_id").ok(),
+            logger_name: logs_block.get::<_, _>(i, "logger_name").ok(),
+        };
 
-        self.inner_view.push_logs(logs, new_batch);
-
-        return Ok(());
+        logs.push(log_entry);
     }
-
-    pub fn finish_loading(&mut self) {
-        self.inner_view.finish_loading();
-    }
+    Ok(logs)
 }
 
 impl Component for TextLogView {

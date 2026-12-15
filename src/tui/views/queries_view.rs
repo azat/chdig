@@ -9,7 +9,6 @@ use ratatui::layout::{Rect, Size};
 use size::{Base, SizeFormatter, Style as SizeStyle};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::mem::take;
 use std::sync::{Arc, Mutex};
 
 use crate::common::RelativeDateTime;
@@ -22,6 +21,7 @@ use crate::interpreter::{
 use crate::interpreter::{
     PROFILE_EVENTS_PREFIX, ProfileEventUnit, SETTINGS_PREFIX, profile_event_unit,
 };
+use crate::model::{Model, ModelContext, ModelHandle, ModelMessage};
 use crate::tui::app::App;
 use crate::tui::clipboard;
 use crate::tui::component::{Canvas, Component, DummyView, Nameable, NamedView, OnEventView};
@@ -36,7 +36,9 @@ use crate::tui::text::TextView;
 use crate::tui::text_search::TextSearchView;
 use crate::tui::views::query_view::QueryView;
 use crate::tui::views::sql_query_view::{Row as QueryResultRow, SQLQueryView, Unit};
-use crate::tui::views::table_view::{TableColumn, TableView, TableViewItem};
+use crate::tui::views::table_view::{
+    TableColumn, TableModel, TableRow, TableSnapshot, TableView, TableViewItem,
+};
 use crate::tui::views::text_log_view::TextLogView;
 use crate::utils::intern;
 use crate::utils::{edit_query, find_common_hostname_prefix_and_suffix, get_query};
@@ -326,7 +328,23 @@ impl PartialEq<Query> for Query {
     }
 }
 
-impl TableViewItem<QueriesColumn> for Query {
+/// Projection-specific fields live here so filtering, selecting and changing
+/// hostname prefixes never copy the SQL text, settings or profile events.
+#[derive(Clone)]
+struct QueryRow {
+    query: Arc<Query>,
+    display_host_name: Option<String>,
+    selection: bool,
+}
+
+impl std::ops::Deref for QueryRow {
+    type Target = Query;
+    fn deref(&self) -> &Query {
+        &self.query
+    }
+}
+
+impl TableViewItem<QueriesColumn> for QueryRow {
     fn to_column(&self, column: QueriesColumn) -> String {
         let formatter = SizeFormatter::new()
             .with_base(Base::Base2)
@@ -460,25 +478,98 @@ impl TableViewItem<QueriesColumn> for Query {
     }
 }
 
+impl TableRow for QueryRow {
+    type Key = QueryKey;
+    fn key(&self) -> QueryKey {
+        query_key(self)
+    }
+}
+
+enum QueriesMessage {
+    Data(Columns),
+    Filter(Filter, Option<String>),
+    Sort(QueriesColumn, Ordering),
+    Selection(Arc<HashSet<QueryKey>>),
+}
+
+impl ModelMessage for QueriesMessage {
+    type Key = std::mem::Discriminant<Self>;
+    fn key(&self) -> Option<Self::Key> {
+        Some(std::mem::discriminant(self))
+    }
+}
+
+type QuerySet = Arc<HashMap<QueryKey, Arc<Query>>>;
+
+struct QueriesModel {
+    table: TableModel<QueriesColumn>,
+    items: QuerySet,
+    rows: Option<Arc<Vec<QueryRow>>>,
+    loaded: bool,
+    query_id: Option<String>,
+    selected: Arc<HashSet<QueryKey>>,
+    options: ViewOptions,
+    is_system_processes: bool,
+    parsed_filter: Filter,
+}
+
+struct QueriesSnapshot {
+    table: TableSnapshot<QueryRow, QueriesColumn>,
+    // Actions on distributed queries need the hidden shards as well.
+    items: QuerySet,
+}
+
+impl Model for QueriesModel {
+    type Message = QueriesMessage;
+    type Snapshot = QueriesSnapshot;
+    fn update(&mut self, message: QueriesMessage, ctx: &ModelContext<'_>) -> Result<()> {
+        match message {
+            QueriesMessage::Data(block) => self.decode(block, ctx)?,
+            QueriesMessage::Filter(filter, id) => {
+                self.parsed_filter = filter;
+                self.query_id = id;
+            }
+            QueriesMessage::Selection(selected) => self.selected = selected,
+            QueriesMessage::Sort(col, order) => {
+                self.table.order = Some((col, order));
+                return Ok(());
+            }
+        }
+        self.rows = None;
+        Ok(())
+    }
+    fn snapshot(&mut self, ctx: &ModelContext<'_>) -> Result<QueriesSnapshot> {
+        let rows = match &self.rows {
+            Some(rows) => rows.clone(),
+            None => {
+                let rows = Arc::new(self.visible_queries(ctx)?);
+                self.rows = Some(rows.clone());
+                rows
+            }
+        };
+        Ok(QueriesSnapshot {
+            table: self.table.snapshot(rows, |_| true, ctx)?,
+            items: self.items.clone(),
+        })
+    }
+}
+
 pub struct QueriesView {
     context: ContextArc,
-    table: TableView<Query, QueriesColumn>,
-    items: HashMap<QueryKey, Query>,
-    // Suppresses is_new highlighting on the very first update().
-    loaded: bool,
+    model: ModelHandle<QueriesModel>,
+    table: TableView<QueryRow, QueriesColumn>,
+    items: QuerySet,
     // For show only specific query
     query_id: Option<String>,
     // For multi selection
     selected_query_ids: HashSet<QueryKey>,
     has_selection_column: bool,
-    options: ViewOptions,
     // Is this running processes, or queries from system.query_log?
     is_system_processes: bool,
     // Used to filter queries: the text (shared with the settings dialog and
     // the refresh callback, which translates it to SQL) and its parsed form
     // applied to the loaded rows
     filter: Arc<Mutex<String>>,
-    parsed_filter: Filter,
     // Number of queries to render
     limit: Arc<Mutex<u64>>,
     view_name: Arc<str>,
@@ -494,50 +585,57 @@ pub enum Type {
     LastQueryLog,
 }
 
-impl QueriesView {
-    pub fn update(&mut self, processes: Columns) -> Result<()> {
-        let prev_items = take(&mut self.items);
-
-        // Selected queries should be updated, since in the new query list it may not be exists
-        // already
-        let mut new_selected_query_ids = HashSet::new();
+impl QueriesModel {
+    fn decode(&mut self, processes: Columns, ctx: &ModelContext<'_>) -> Result<()> {
+        let mut items = HashMap::with_capacity(processes.row_count());
 
         for i in 0..processes.row_count() {
+            if i % 256 == 0 {
+                ctx.check()?;
+            }
             let mut query = Query::from_clickhouse_block(&processes, i, self.is_system_processes)?;
 
             let key = query_key(&query);
-            if self.selected_query_ids.contains(&key) {
-                new_selected_query_ids.insert(key.clone());
-            }
-
-            if let Some(prev_item) = prev_items.get(&key) {
+            if let Some(prev_item) = self.items.get(&key) {
                 query.prev_elapsed = Some(prev_item.elapsed);
                 query.prev_profile_events = Some(prev_item.profile_events.clone());
             } else if self.loaded {
                 query.is_new = true;
             }
 
-            self.items.insert(key, query);
+            items.insert(key, query);
         }
 
-        queries_count_subqueries(&mut self.items);
+        queries_count_subqueries(&mut items);
         if !self.options.no_subqueries {
-            queries_sum_profile_events(&mut self.items);
+            queries_sum_profile_events(&mut items);
         }
 
-        self.selected_query_ids = new_selected_query_ids;
+        self.items = Arc::new(
+            items
+                .into_iter()
+                .map(|(key, query)| (key, Arc::new(query)))
+                .collect(),
+        );
         self.loaded = true;
-        self.update_view();
 
         return Ok(());
     }
 
-    fn update_view(&mut self) {
+    fn visible_queries(&self, ctx: &ModelContext<'_>) -> Result<Vec<QueryRow>> {
+        let project = |key: &QueryKey, query: &Arc<Query>| QueryRow {
+            query: query.clone(),
+            selection: self.selected.contains(key),
+            display_host_name: None,
+        };
         let mut items = Vec::new();
         if let Some(query_id) = &self.query_id {
-            for query in self.items.values() {
+            for (i, (key, query)) in self.items.iter().enumerate() {
+                if i % 256 == 0 {
+                    ctx.check()?;
+                }
                 if query.initial_query_id == *query_id {
-                    items.push(query.clone());
+                    items.push(project(key, query));
                 }
             }
         } else {
@@ -546,7 +644,10 @@ impl QueriesView {
                 query_ids.insert(&query.query_id);
             }
 
-            for query in self.items.values() {
+            for (i, (key, query)) in self.items.iter().enumerate() {
+                if i % 256 == 0 {
+                    ctx.check()?;
+                }
                 if self.options.group_by {
                     // In case of grouping, do not show initial queries if they have initial query.
                     if !query.is_initial_query && query_ids.contains(&query.initial_query_id) {
@@ -558,7 +659,7 @@ impl QueriesView {
                 if !self.parsed_filter.matches(query) {
                     continue;
                 }
-                items.push(query.clone());
+                items.push(project(key, query));
             }
         }
 
@@ -588,15 +689,15 @@ impl QueriesView {
             }
         }
 
-        self.table.set_items_stable(items);
-        self.sync_selection();
+        Ok(items)
     }
+}
 
-    /// Sync the marker column and per-item selection flags with
-    /// selected_query_ids on the items already in the table. Kept separate
-    /// from update_view so that toggling a selection does not pay for a full
-    /// item rebuild (deep-cloning every Query).
+impl QueriesView {
     fn sync_selection(&mut self) {
+        self.model.send(QueriesMessage::Selection(Arc::new(
+            self.selected_query_ids.clone(),
+        )));
         if self.selected_query_ids.is_empty() {
             if self.has_selection_column {
                 self.table.remove_column(0);
@@ -608,14 +709,6 @@ impl QueriesView {
             self.table
                 .insert_column(0, QueriesColumn::Selection, "v", |c| c.width(1));
             self.has_selection_column = true;
-        }
-        let ids = &self.selected_query_ids;
-        for item in self.table.borrow_items_mut() {
-            item.selection = ids.contains(&query_key(item));
-        }
-        // The flags feed the sort only for this column.
-        if let Some((QueriesColumn::Selection, _)) = self.table.order() {
-            self.table.sort();
         }
     }
 
@@ -676,7 +769,7 @@ impl QueriesView {
             .table
             .borrow_item(item_index)
             .ok_or(Error::msg("No such row anymore"))?;
-        return Ok(item.clone());
+        return Ok(item.query.as_ref().clone());
     }
 
     fn get_query_ids(&self) -> Result<(Vec<String>, DateTime<Local>, Option<DateTime<Local>>)> {
@@ -870,7 +963,7 @@ impl QueriesView {
                 .items
                 .values()
                 .filter(|q| self.selected_query_ids.contains(&query_key(q)))
-                .cloned()
+                .map(|q| q.as_ref().clone())
                 .collect();
 
             if queries.is_empty() {
@@ -938,25 +1031,18 @@ impl QueriesView {
 
     fn action_show_query(&mut self) -> Result<Option<EventResult>> {
         let selected_query = self.get_selected_query()?;
-        let query = selected_query.original_query.clone();
-        let database = selected_query.current_database.clone();
-        let settings = selected_query.settings.clone();
-
-        let query = get_query(&query, &settings);
-        let query = format!("USE {};\n{}", database, query);
-        let query = crate::tui::highlight_sql(&query);
-
-        self.context
-            .lock()
-            .unwrap()
-            .ui_sink
-            .send(Box::new(move |app: &mut App| {
+        let sink = self.context.lock().unwrap().ui_sink.clone();
+        crate::model::background(move || {
+            let query = get_query(&selected_query.original_query, &selected_query.settings);
+            let query = format!("USE {};\n{}", selected_query.current_database, query);
+            let query = crate::tui::highlight_sql(&query);
+            let _ = sink.send(Box::new(move |app: &mut App| {
                 app.add_layer(
                     Dialog::around(TextSearchView::new("show_query", query))
                         .title("Query (/ ? n N to search)"),
                 );
-            }))
-            .unwrap();
+            }));
+        });
 
         Ok(Some(EventResult::consumed()))
     }
@@ -1023,7 +1109,12 @@ impl QueriesView {
     }
 
     fn action_select_all(&mut self) -> Result<Option<EventResult>> {
-        let keys: Vec<QueryKey> = self.table.borrow_items().iter().map(query_key).collect();
+        let keys: Vec<QueryKey> = self
+            .table
+            .borrow_items()
+            .iter()
+            .map(TableRow::key)
+            .collect();
 
         // Toggle: if all visible rows are already selected, deselect them
         if !keys.is_empty() && keys.iter().all(|k| self.selected_query_ids.contains(k)) {
@@ -1054,8 +1145,8 @@ impl QueriesView {
             *current = text.to_string();
             changed
         };
-        self.parsed_filter = parsed;
-        self.update_view();
+        self.model
+            .send(QueriesMessage::Filter(parsed, self.query_id.clone()));
         if changed {
             log::info!("Set filter to '{}'", text);
             self.bg_runner.schedule();
@@ -1160,7 +1251,10 @@ impl QueriesView {
         let query_id = selected_query.query_id.clone();
 
         self.query_id = Some(query_id);
-        self.update_view();
+        self.model.send(QueriesMessage::Filter(
+            Filter::parse(&self.filter.lock().unwrap()),
+            self.query_id.clone(),
+        ));
 
         Ok(Some(EventResult::consumed()))
     }
@@ -1249,7 +1343,7 @@ impl QueriesView {
             .items
             .values()
             .filter(|q| query_ids_set.contains(&q.query_id))
-            .cloned()
+            .map(|q| q.as_ref().clone())
             .collect();
 
         let mut context_locked = self.context.lock().unwrap();
@@ -1740,7 +1834,7 @@ impl QueriesView {
         let update_callback_limit = limit.clone();
         let update_callback_process_type = processes_type.clone();
         let update_callback_view_name = view_name.clone();
-        let update_callback = move |force: bool| {
+        let update_callback = move |force: bool, target: crate::interpreter::BlockTarget| {
             let view_name = &update_callback_view_name;
             let mut context = update_callback_context.lock().unwrap();
             let filter = QueriesFilter {
@@ -1755,17 +1849,17 @@ impl QueriesView {
                 Type::ProcessList => context.worker.send_owned(
                     &event_owner,
                     force,
-                    WorkerEvent::ProcessList(view_name.clone(), filter, limit),
+                    WorkerEvent::ProcessList(target, filter, limit),
                 ),
                 Type::SlowQueryLog => context.worker.send_owned(
                     &event_owner,
                     force,
-                    WorkerEvent::SlowQueryLog(view_name.clone(), filter, start_time, end_time, limit),
+                    WorkerEvent::SlowQueryLog(target, filter, start_time, end_time, limit),
                 ),
                 Type::LastQueryLog => context.worker.send_owned(
                     &event_owner,
                     force,
-                    WorkerEvent::LastQueryLog(view_name.clone(), filter, start_time, end_time, limit),
+                    WorkerEvent::LastQueryLog(target, filter, start_time, end_time, limit),
                 ),
             }
         };
@@ -1779,7 +1873,7 @@ impl QueriesView {
             let ctx = context.lock().unwrap();
             (ctx.options.clickhouse.cluster.is_some(), ctx.selected_host.clone())
         };
-        let mut table = TableView::<Query, QueriesColumn>::new();
+        let mut table = TableView::<QueryRow, QueriesColumn>::new();
         // The columns the table got (a configured one may be inapplicable)
         let mut added: Vec<QueriesColumn> = Vec::new();
         let mut add = |col: QueriesColumn, label: &str, width: ColumnWidth| {
@@ -1937,22 +2031,31 @@ impl QueriesView {
         let bg_runner_cv = context.lock().unwrap().background_runner_cv.clone();
         let bg_runner_generation = context.lock().unwrap().background_runner_generation.clone();
         let mut bg_runner = BackgroundRunner::new(delay, bg_runner_cv, bg_runner_generation);
-        bg_runner.start(update_callback);
+        let model = context.lock().unwrap().ui_sink.model(QueriesModel {
+            table: table.table_model(), items: Arc::default(), rows: None,
+            selected: Arc::default(), query_id: None, loaded: false, options: view_options,
+            is_system_processes, parsed_filter,
+        });
+        let sort = model.sender();
+        table.bind_sort(move |col, order| { sort.send(QueriesMessage::Sort(col, order)); });
+        let data = model.sender();
+        let target = crate::interpreter::BlockTarget::new(view_name.clone(), move |block| {
+            data.send(QueriesMessage::Data(block));
+        });
+        bg_runner.start(move |force| update_callback(force, target.clone()));
 
         let processes_view = QueriesView {
             context: context.clone(),
             table,
-            items: HashMap::new(),
-            loaded: false,
+            items: Arc::default(),
+            model,
             query_id: None,
             selected_query_ids: HashSet::new(),
             has_selection_column: false,
-            options: view_options,
             is_system_processes,
             filter,
             limit,
             view_name: view_name.clone(),
-            parsed_filter,
             bg_runner,
         };
 
@@ -2118,10 +2221,29 @@ impl Drop for QueriesView {
             .unwrap()
             .view_actions
             .retain(|a| a.owner != self.view_name);
+        self.table.retire_rows();
+        let items = std::mem::take(&mut self.items);
+        crate::model::background(move || drop(items));
     }
 }
 
 impl Component for QueriesView {
+    fn sync(&mut self) -> bool {
+        let Some(snapshot) = self.model.take_changed() else {
+            return false;
+        };
+        let old = std::mem::replace(&mut self.items, snapshot.items);
+        crate::model::background(move || drop(old));
+        self.table.set_snapshot(snapshot.table);
+        let count = self.selected_query_ids.len();
+        self.selected_query_ids
+            .retain(|id| self.items.contains_key(id));
+        if self.selected_query_ids.len() != count {
+            self.sync_selection();
+        }
+        true
+    }
+
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, focused: bool) {
         self.table.draw(canvas, area, focused);
     }

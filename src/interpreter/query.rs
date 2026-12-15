@@ -51,9 +51,7 @@ pub fn profile_event_unit(name: &str) -> ProfileEventUnit {
 
 #[derive(Clone, Debug)]
 pub struct Query {
-    pub selection: bool,
     pub host_name: String,
-    pub display_host_name: Option<String>,
     pub user: String,
     pub initial_user: String,
     pub exception: String,
@@ -113,9 +111,7 @@ impl Query {
         settings.shrink_to_fit();
 
         Ok(Query {
-            selection: false,
             host_name: columns.get::<_, _>(row_index, "host_name")?,
-            display_host_name: None,
             user: columns.get::<_, _>(row_index, "user")?,
             initial_user: columns.get::<_, _>(row_index, "initial_user")?,
             exception: columns.get::<_, _>(row_index, "exception")?,

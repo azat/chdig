@@ -1,7 +1,113 @@
 use chrono::{DateTime, Local};
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Copy-on-write index. A reader keeps the old list of pages while the writer
+/// appends or prepends a block. Only the page at the splice can need copying.
+#[derive(Clone, Default)]
+pub(super) struct Pages<T> {
+    pages: Arc<Vec<Page<T>>>,
+    len: usize,
+}
+
+#[derive(Clone)]
+struct Page<T> {
+    start: usize,
+    // For cumulative row counts, the number of rows inserted ahead of
+    // this page since it was measured. Always zero in the file index.
+    shift: usize,
+    values: Arc<Vec<T>>,
+}
+
+impl<T: Clone> Pages<T> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn clear(&mut self) {
+        self.pages = Arc::default();
+        self.len = 0;
+    }
+    fn page(&self, index: usize) -> Option<&Page<T>> {
+        let page = self
+            .pages
+            .partition_point(|p| p.start <= index)
+            .checked_sub(1)?;
+        self.pages.get(page)
+    }
+    fn splice(&mut self, pos: usize, values: Vec<T>, shift: usize) {
+        if values.is_empty() {
+            return;
+        }
+        assert!(pos <= self.len);
+        let pages = Arc::make_mut(&mut self.pages);
+        let at = pages.partition_point(|page| page.start < pos);
+        if at > 0 {
+            let prev = &mut pages[at - 1];
+            if pos < prev.start + prev.values.len() {
+                let tail = Arc::make_mut(&mut prev.values).split_off(pos - prev.start);
+                let tail = Page {
+                    start: pos,
+                    shift: prev.shift,
+                    values: Arc::new(tail),
+                };
+                pages.insert(at, tail);
+            }
+        }
+        let count = values.len();
+        for page in &mut pages[at..] {
+            page.start += count;
+            page.shift += shift;
+        }
+        // Pack small tailing updates instead of growing the page directory
+        // by one entry each time a single log line arrives.
+        if at > 0 && pages[at - 1].shift == 0 && pages[at - 1].values.len() + count <= 1024 {
+            Arc::make_mut(&mut pages[at - 1].values).extend(values);
+        } else {
+            pages.insert(
+                at,
+                Page {
+                    start: pos,
+                    shift: 0,
+                    values: Arc::new(values),
+                },
+            );
+        }
+        self.len += count;
+    }
+}
+
+impl Pages<usize> {
+    pub fn get(&self, index: usize) -> Option<usize> {
+        let p = self.page(index)?;
+        Some(p.values.get(index - p.start)? + p.shift)
+    }
+    pub fn total(&self) -> usize {
+        self.pages
+            .last()
+            .map_or(0, |p| p.values.last().unwrap() + p.shift)
+    }
+    pub fn insert_rows(&mut self, pos: usize, values: Vec<usize>) {
+        let before = pos.checked_sub(1).map_or(0, |i| self.get(i).unwrap());
+        let shift = values.last().map_or(0, |end| end - before);
+        self.splice(pos, values, shift);
+    }
+    pub fn binary_search(&self, value: &usize) -> Result<usize, usize> {
+        let at = self
+            .pages
+            .partition_point(|p| p.values.last().unwrap() + p.shift < *value);
+        let Some(p) = self.pages.get(at) else {
+            return Err(self.len);
+        };
+        p.values
+            .binary_search(&(*value - p.shift))
+            .map(|i| p.start + i)
+            .map_err(|i| p.start + i)
+    }
+}
 
 #[derive(Clone)]
 pub struct LogEntry {
@@ -22,24 +128,33 @@ pub struct LogStore {
     backing: Backing,
     // Logical display order; insert_at() splices here while the file only
     // appends, so logical order != file order in descending mode.
-    index: Vec<IndexEntry>,
+    index: Pages<IndexEntry>,
     // The cache updates on reads, which happen behind &self (draw_content,
     // write_text); Mutex rather than RefCell to keep LogStore Sync.
     cache: Mutex<WindowCache>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct IndexEntry {
     offset: u64,
     len: u32,
 }
 
+#[derive(Clone)]
 enum Backing {
     // Nothing pushed yet, the temp file is created lazily.
     Unopened,
-    File { file: File, end: u64 },
+    File { file: Arc<LogFile>, end: u64 },
     // Fallback if the temp file cannot be created (behaves like the old Vec).
-    Memory(Vec<LogEntry>),
+    Memory(Arc<Vec<LogEntry>>),
+}
+
+struct LogFile {
+    file: File,
+    // The portable read_exact_at fallback seeks on the same descriptor as
+    // the writer. Unix readers use pread, so they never wait for the writer.
+    #[cfg(not(unix))]
+    cursor: Mutex<()>,
 }
 
 const CACHE_WINDOW: usize = 256;
@@ -60,7 +175,7 @@ impl LogStore {
     pub fn new() -> Self {
         LogStore {
             backing: Backing::Unopened,
-            index: Vec::new(),
+            index: Pages::default(),
             cache: Mutex::new(WindowCache::default()),
         }
     }
@@ -77,12 +192,22 @@ impl LogStore {
         self.len() == 0
     }
 
+    /// An independent cache is essential: a long model scan must neither
+    /// evict the viewport's window nor hold a lock needed by draw().
+    pub(super) fn reader(&self) -> Self {
+        Self {
+            backing: self.backing.clone(),
+            index: self.index.clone(),
+            cache: Mutex::default(),
+        }
+    }
+
     pub fn append(&mut self, batch: Vec<LogEntry>) {
         match self.write_batch(&batch) {
-            Some(index) => self.index.extend(index),
+            Some(index) => self.index.splice(self.index.len(), index, 0),
             None => {
                 if let Backing::Memory(entries) = &mut self.backing {
-                    entries.extend(batch);
+                    Arc::make_mut(entries).extend(batch);
                 }
             }
         }
@@ -102,12 +227,12 @@ impl LogStore {
                         cache.entries.clear();
                     }
                 }
-                self.index.splice(pos..pos, index);
+                self.index.splice(pos, index, 0);
             }
             None => {
                 if let Backing::Memory(entries) = &mut self.backing {
                     let pos = pos.min(entries.len());
-                    entries.splice(pos..pos, batch);
+                    Arc::make_mut(entries).splice(pos..pos, batch);
                 }
             }
         }
@@ -136,7 +261,9 @@ impl LogStore {
         let end = usize::min(start + CACHE_WINDOW, self.index.len());
         let mut entries = Vec::with_capacity(end - start);
         let mut buf = Vec::new();
-        for entry in &self.index[start..end] {
+        for i in start..end {
+            let page = self.index.page(i)?;
+            let entry = page.values[i - page.start];
             buf.resize(entry.len as usize, 0);
             if let Err(e) = read_exact_at(file, entry.offset, &mut buf) {
                 log::error!("LogStore: failed to read log entry: {}", e);
@@ -160,13 +287,20 @@ impl LogStore {
     fn write_batch(&mut self, batch: &[LogEntry]) -> Option<Vec<IndexEntry>> {
         if let Backing::Unopened = self.backing {
             self.backing = match tempfile::tempfile() {
-                Ok(file) => Backing::File { file, end: 0 },
+                Ok(file) => Backing::File {
+                    file: Arc::new(LogFile {
+                        file,
+                        #[cfg(not(unix))]
+                        cursor: Mutex::new(()),
+                    }),
+                    end: 0,
+                },
                 Err(e) => {
                     log::error!(
                         "LogStore: cannot create temporary file, keeping logs in memory: {}",
                         e
                     );
-                    Backing::Memory(Vec::new())
+                    Backing::Memory(Arc::default())
                 }
             };
         }
@@ -177,8 +311,11 @@ impl LogStore {
         let mut index = Vec::with_capacity(batch.len());
         let mut buf = Vec::new();
         let result = (|| -> io::Result<()> {
+            #[cfg(not(unix))]
+            let _guard = file.cursor.lock().unwrap();
+            let mut file = &file.file;
             file.seek(SeekFrom::Start(*end))?;
-            let mut out = BufWriter::new(&*file);
+            let mut out = BufWriter::new(file);
             for entry in batch {
                 buf.clear();
                 encode_entry(entry, &mut buf);
@@ -202,14 +339,16 @@ impl LogStore {
 }
 
 #[cfg(unix)]
-fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+fn read_exact_at(file: &LogFile, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
+    file.file.read_exact_at(buf, offset)
 }
 
 #[cfg(not(unix))]
-fn read_exact_at(mut file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+fn read_exact_at(file: &LogFile, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     use std::io::Read;
+    let _guard = file.cursor.lock().unwrap();
+    let mut file = &file.file;
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)
 }
@@ -397,9 +536,25 @@ mod tests {
     }
 
     #[test]
+    fn readers_keep_their_order_across_insertions() {
+        let mut writer = LogStore::new();
+        writer.append((0..1500).map(entry).collect());
+        let old = writer.reader();
+        writer.insert_at(500, vec![entry(2000)]);
+        writer.insert_at(0, vec![entry(2001)]);
+        writer.append(vec![entry(2002)]);
+        assert_eq!(old.len(), 1500);
+        assert_eq!(old.with_entry(500, |e| e.thread_id), Some(500));
+        let current = writer.reader();
+        for (index, id) in [(0, 2001), (500, 499), (501, 2000), (502, 500), (1502, 2002)] {
+            assert_eq!(current.with_entry(index, |e| e.thread_id), Some(id));
+        }
+    }
+
+    #[test]
     fn memory_fallback() {
         let mut store = LogStore::new();
-        store.backing = Backing::Memory(Vec::new());
+        store.backing = Backing::Memory(Arc::default());
         store.append((5..10).map(entry).collect());
         store.insert_at(0, (0..5).map(entry).collect());
         assert_eq!(store.len(), 10);
