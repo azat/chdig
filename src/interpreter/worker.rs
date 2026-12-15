@@ -859,28 +859,26 @@ async fn fetch_flamegraph(
 async fn render_flamegraph(
     cb_sink: UiSink,
     title: String,
-    data: String,
+    block: Columns,
     source: Option<FlamegraphSource>,
     live: bool,
     target: Option<Arc<str>>,
 ) -> Result<()> {
+    let label = title.clone();
+    let graph = crate::model::compute(move || {
+        let data = flamegraph::block_to_folded(&block);
+        if live {
+            // Empty data is fine here: the updates will fill it in.
+            Ok(flamegraph::new_live_app(label, data))
+        } else {
+            flamegraph::new_app(label, data).map_err(|e| e.to_string())
+        }
+    })
+    .await?;
     cb_sink
-        .send(Box::new(move |app: &mut App| {
-            if live {
-                // Empty data is fine here: the updates will fill it in
-                app.show_flamelens(
-                    flamegraph::new_live_app(title.clone(), data),
-                    source,
-                    title,
-                    true,
-                    target,
-                );
-            } else {
-                match flamegraph::new_app(title.clone(), data) {
-                    Ok(fl) => app.show_flamelens(fl, source, title, false, target),
-                    Err(err) => app.add_layer(Dialog::info(err.to_string())),
-                }
-            }
+        .send(Box::new(move |app: &mut App| match graph {
+            Ok(fl) => app.show_flamelens(fl, source, title, live, target),
+            Err(error) => app.add_layer(Dialog::info(error)),
         }))
         .map_err(|_| anyhow!("Cannot send message to UI"))?;
     return Ok(());
@@ -1376,15 +1374,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             };
             let flamegraph_block =
                 fetch_flamegraph(&clickhouse, &source, selected_host.as_ref()).await?;
-            render_flamegraph(
-                cb_sink,
-                title,
-                flamegraph::block_to_folded(&flamegraph_block),
-                Some(source),
-                live,
-                target,
-            )
-            .await?;
+            render_flamegraph(cb_sink, title, flamegraph_block, Some(source), live, target).await?;
             *need_clear = true;
         }
         Event::JemallocFlameGraph(target) => {
@@ -1394,7 +1384,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             render_flamegraph(
                 cb_sink,
                 "ClickHouse Server jemalloc".to_string(),
-                flamegraph::block_to_folded(&flamegraph_block),
+                flamegraph_block,
                 Some(source),
                 true,
                 target,
@@ -1415,15 +1405,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             };
             let flamegraph_block =
                 fetch_flamegraph(&clickhouse, &source, selected_host.as_ref()).await?;
-            render_flamegraph(
-                cb_sink,
-                title,
-                flamegraph::block_to_folded(&flamegraph_block),
-                Some(source),
-                live,
-                None,
-            )
-            .await?;
+            render_flamegraph(cb_sink, title, flamegraph_block, Some(source), live, None).await?;
             *need_clear = true;
         }
         Event::QueryFlameGraphDiff(trace_type, start, end, query_ids_a, query_ids_b) => {
@@ -1444,16 +1426,18 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                     selected_host.as_ref(),
                 ),
             )?;
-            let before = flamegraph::block_to_folded(&block_a);
-            let after = flamegraph::block_to_folded(&block_b);
+            let graph = crate::model::compute(move || {
+                let before = flamegraph::block_to_folded(&block_a);
+                let after = flamegraph::block_to_folded(&block_b);
+                flamegraph::new_diff_app(title, before, after).map_err(|e| e.to_string())
+            })
+            .await?;
             cb_sink
-                .send(Box::new(
-                    move |app: &mut App| match flamegraph::new_diff_app(title, before, after) {
-                        // No source -> the 'S' share shortcut is a no-op here.
-                        Ok(fl) => app.show_flamelens(fl, None, String::new(), false, None),
-                        Err(err) => app.add_layer(Dialog::info(err.to_string())),
-                    },
-                ))
+                .send(Box::new(move |app: &mut App| match graph {
+                    // No source -> the 'S' share shortcut is a no-op here.
+                    Ok(fl) => app.show_flamelens(fl, None, String::new(), false, None),
+                    Err(err) => app.add_layer(Dialog::info(err.to_string())),
+                }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
             *need_clear = true;
         }
@@ -1469,7 +1453,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             render_flamegraph(
                 cb_sink,
                 title.to_string(),
-                flamegraph::block_to_folded(&flamegraph_block),
+                flamegraph_block,
                 Some(source),
                 true,
                 target,
@@ -1480,7 +1464,9 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
         Event::ShareFlameGraph(source, title, slot) => {
             let flamegraph_block =
                 fetch_flamegraph(&clickhouse, &source, selected_host.as_ref()).await?;
-            let data = flamegraph::block_to_folded(&flamegraph_block);
+            let data =
+                crate::model::compute(move || flamegraph::block_to_folded(&flamegraph_block))
+                    .await?;
             let result = flamegraph::share(title, data, &pastila, |message| {
                 update_statusbar(&cb_sink, message)
             })
@@ -1520,12 +1506,17 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             let tic = Instant::now();
             let flamegraph_block =
                 fetch_flamegraph(&clickhouse, &source, selected_host.as_ref()).await?;
-            let folded = flamegraph::block_to_folded(&flamegraph_block);
+            let parsed = crate::model::compute(move || {
+                let folded = flamegraph::block_to_folded(&flamegraph_block);
+                (!folded.trim().is_empty())
+                    .then(|| flamelens::flame::FlameGraph::from_string(folded, true))
+            })
+            .await?;
             // An empty result (e.g. trace_log not flushed yet, or the
             // stack_trace query finished) keeps the current graph on screen
-            if !folded.trim().is_empty() {
+            if let Some(flamegraph) = parsed {
                 *slot.0.lock().unwrap() = Some(flamelens::app::ParsedFlameGraph {
-                    flamegraph: flamelens::flame::FlameGraph::from_string(folded, true),
+                    flamegraph,
                     elapsed: tic.elapsed(),
                 });
             }
@@ -1569,7 +1560,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 .explain_syntax(database.as_str(), query.as_str(), &settings)
                 .await?
                 .join("\n");
-            let query = highlight_sql(&query);
+            let query = crate::model::compute(move || highlight_sql(&query)).await?;
             cb_sink
                 .send(Box::new(move |app: &mut App| {
                     app.add_layer(
@@ -1661,7 +1652,8 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
             let create_statement = clickhouse
                 .show_create_table(database.as_str(), table.as_str())
                 .await?;
-            let create_statement = highlight_sql(&create_statement);
+            let create_statement =
+                crate::model::compute(move || highlight_sql(&create_statement)).await?;
             let title = format!("CREATE TABLE {}.{}", database, table);
             cb_sink
                 .send(Box::new(move |app: &mut App| {

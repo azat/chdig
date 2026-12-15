@@ -1006,25 +1006,18 @@ impl QueriesView {
 
     fn action_show_query(&mut self) -> Result<Option<EventResult>> {
         let selected_query = self.get_selected_query()?;
-        let query = selected_query.original_query.clone();
-        let database = selected_query.current_database.clone();
-        let settings = selected_query.settings.clone();
-
-        let query = get_query(&query, &settings);
-        let query = format!("USE {};\n{}", database, query);
-        let query = crate::tui::highlight_sql(&query);
-
-        self.context
-            .lock()
-            .unwrap()
-            .ui_sink
-            .send(Box::new(move |app: &mut App| {
+        let sink = self.context.lock().unwrap().ui_sink.clone();
+        crate::model::background(move || {
+            let query = get_query(&selected_query.original_query, &selected_query.settings);
+            let query = format!("USE {};\n{}", selected_query.current_database, query);
+            let query = crate::tui::highlight_sql(&query);
+            let _ = sink.send(Box::new(move |app: &mut App| {
                 app.add_layer(
                     Dialog::around(TextSearchView::new("show_query", query))
                         .title("Query (/ ? n N to search)"),
                 );
-            }))
-            .unwrap();
+            }));
+        });
 
         Ok(Some(EventResult::consumed()))
     }

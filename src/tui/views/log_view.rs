@@ -1143,10 +1143,18 @@ impl LogContent {
 
     // Write text content from the rendered rows directly to a writer, either
     // plain or with ANSI SGR escapes reproducing the styles
-    fn write_text<W: Write>(&self, writer: &mut W, ansi: bool) -> Result<()> {
+    fn write_text<W: Write>(
+        &self,
+        writer: &mut W,
+        ansi: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
         let visible_count = self.visible_log_count();
 
         for i in 0..visible_count {
+            if i % 256 == 0 {
+                anyhow::ensure!(!cancelled(), "Export cancelled");
+            }
             let result = self.with_visible_log(i, |log| -> Result<()> {
                 let styled = self.render_log(log, None).0;
 
@@ -1716,23 +1724,23 @@ fn save_file_impl(app: &mut App) {
         return;
     }
 
-    let result = app.call_on_name("logs", |base: &mut LogViewBase| -> Result<()> {
-        let mut file = fs::File::create(&file_path)?;
-        base.write_text(&mut file, /* ansi= */ false)?;
-        Ok(())
+    let Some(content) = app.call_on_name("logs", |base: &mut LogViewBase| base.reader()) else {
+        app.add_layer(Dialog::info("Error: Could not access log content"));
+        return;
+    };
+    let sink = app.cb_sink().clone();
+    crate::model::background(move || {
+        let save = || -> Result<()> {
+            let mut file = std::io::BufWriter::new(fs::File::create(&file_path)?);
+            content.write_text(&mut file, false, || false)?;
+            Ok(file.flush()?)
+        };
+        let message = match save() {
+            Ok(()) => format!("Logs saved to: {file_path}"),
+            Err(error) => format!("Error saving file: {error}"),
+        };
+        let _ = sink.send(Box::new(move |app| app.add_layer(Dialog::info(message))));
     });
-
-    match result {
-        Some(Ok(_)) => {
-            app.add_layer(Dialog::info(format!("Logs saved to: {}", file_path)));
-        }
-        Some(Err(err)) => {
-            app.add_layer(Dialog::info(format!("Error saving file: {}", err)));
-        }
-        None => {
-            app.add_layer(Dialog::info("Error: Could not access log content"));
-        }
-    }
 }
 
 fn show_save_prompt(app: &mut App) {
@@ -1762,35 +1770,42 @@ fn show_share_prompt(app: &mut App) {
         let context = context.clone();
         app.pop_layer();
 
-        let content = app.call_on_name("logs", |base: &mut LogViewBase| -> Result<String> {
-            let mut buffer = Vec::new();
-            base.write_text(&mut buffer, /* ansi= */ true)?;
-            Ok(String::from_utf8(buffer)?)
-        });
-
-        let content = match content {
-            Some(Ok(c)) => c,
-            Some(Err(e)) => {
-                app.add_layer(Dialog::info(format!("Error reading logs: {}", e)));
-                return;
-            }
-            None => {
-                app.add_layer(Dialog::info("Error: Could not access log content"));
-                return;
-            }
+        let Some(content) = app.call_on_name("logs", |base: &mut LogViewBase| base.reader()) else {
+            app.add_layer(Dialog::info("Error: Could not access log content"));
+            return;
         };
-
-        if content.trim().is_empty() {
+        if content.visible_log_count() == 0 {
             app.add_layer(Dialog::info("No logs to share"));
             return;
         }
 
         let owner = context.lock().unwrap().worker.event_owner();
-        context.lock().unwrap().worker.send_owned(
-            &owner,
-            true,
-            WorkerEvent::ShareLogs(content.into()),
-        );
+        let request = Arc::downgrade(&owner);
+        let sink = app.cb_sink().clone();
+        crate::model::background(move || {
+            let mut buffer = Vec::new();
+            let result = content
+                .write_text(&mut buffer, true, || request.strong_count() == 0)
+                .and_then(|_| Ok(String::from_utf8(buffer)?));
+            let Some(owner) = request.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(text) => context.lock().unwrap().worker.send_owned(
+                    &owner,
+                    true,
+                    WorkerEvent::ShareLogs(text.into()),
+                ),
+                Err(error) => {
+                    let _ = sink.send(Box::new(move |app| {
+                        if request.upgrade().is_some() {
+                            app.remove_layer_by_name("uploading_logs");
+                            app.add_layer(Dialog::info(format!("Error reading logs: {error}")));
+                        }
+                    }));
+                }
+            }
+        });
 
         // The dialog holds the upload's EventOwner (captured by the
         // Cancel callback): dropping the layer on any dismissal path

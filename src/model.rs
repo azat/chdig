@@ -35,6 +35,20 @@ pub(crate) fn background(job: impl FnOnce() + Send + 'static) {
     POOL.send(Box::new(job)).expect("model pool stopped");
 }
 
+/// A one-off CPU step of a cancellable async request. Keep the request alive
+/// until it completes so superseding it also discards its pending result.
+pub(crate) async fn compute<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = oneshot::channel();
+    background(move || {
+        if !tx.is_closed() {
+            let _ = tx.send(job());
+        }
+    });
+    Ok(rx.await?)
+}
+
 /// A key identifies a replaceable *pending* setting. None is a FIFO barrier:
 /// e.g. two log appends must both run, with intervening settings in order.
 pub trait ModelMessage: Send + 'static {
