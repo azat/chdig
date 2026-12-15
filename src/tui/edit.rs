@@ -11,6 +11,8 @@ type OnSubmit = Arc<dyn Fn(&mut App, &str) + Send + Sync>;
 
 /// Single-line text input.
 pub struct EditView {
+    binding: Option<super::State<String>>,
+    seen: Option<u64>,
     content: String,
     /// Byte offset of the cursor within `content`.
     cursor: usize,
@@ -35,6 +37,8 @@ impl EditView {
     pub fn new() -> Self {
         Self {
             content: String::new(),
+            binding: None,
+            seen: None,
             cursor: 0,
             offset: 0,
             last_width: 0,
@@ -85,6 +89,21 @@ impl EditView {
         self
     }
 
+    pub fn bind(mut self, state: super::State<String>) -> Self {
+        self.binding = Some(state);
+        self.read_binding();
+        self
+    }
+    fn read_binding(&mut self) {
+        if let Some(state) = &self.binding
+            && let Some(value) = state.read_changed(&mut self.seen)
+            && value != self.content
+        {
+            self.content = value;
+            self.offset = 0;
+            self.cursor = if self.readonly { 0 } else { self.content.len() };
+        }
+    }
     pub fn get_content(&self) -> String {
         self.content.clone()
     }
@@ -106,6 +125,9 @@ impl EditView {
     }
 
     fn make_edit_cb(&self) -> super::event::Callback {
+        if let Some(state) = &self.binding {
+            state.set(self.content.clone());
+        }
         let cb = self.on_edit.clone();
         let content = self.content.clone();
         let cursor = self.cursor;
@@ -189,6 +211,7 @@ impl EditView {
 impl Component for EditView {
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, focused: bool) {
         self.last_width = area.width;
+        self.read_binding();
         let style = if focused {
             self.focused_style
         } else {
@@ -216,12 +239,14 @@ impl Component for EditView {
     }
 
     fn required_size(&mut self, max: Size) -> Size {
+        self.read_binding();
         // Grow with content, like cursive's EditView with auto width.
         let width = (str_width(&self.content) as u16 + 1).clamp(1, max.width);
         Size::new(width, 1)
     }
 
     fn on_event(&mut self, event: &Event) -> EventResult {
+        self.read_binding();
         if self.readonly {
             match event {
                 Event::Char(_)

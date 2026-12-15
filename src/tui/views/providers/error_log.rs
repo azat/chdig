@@ -1,8 +1,6 @@
 use crate::{
     interpreter::{ContextArc, options::ChDigViews},
-    tui::{
-        App, Nameable, Navigation, Resizable, ViewProvider, views::sql_query_view::SQLQueryView,
-    },
+    tui::{App, Navigation, Resizable, ViewProvider, views::sql_query_view::SQLQueryView},
 };
 
 pub struct ErrorLogViewProvider;
@@ -19,7 +17,7 @@ impl ViewProvider for ErrorLogViewProvider {
     fn show(&self, app: &mut App, context: ContextArc, _instance: Option<&str>) {
         let view_name = "error_log";
 
-        if app.focus_name(view_name) {
+        if app.workspace().focus_slot(view_name) {
             return;
         }
 
@@ -75,6 +73,6 @@ impl ViewProvider for ErrorLogViewProvider {
         view.get_inner_mut().set_title(view_name);
         view.get_inner_mut().set_bar_columns(vec![("bar", "total")]);
 
-        app.present_view(view_name, view.with_name(view_name).full_screen());
+        app.present_view(view_name, view.full_screen());
     }
 }

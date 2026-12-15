@@ -1,9 +1,9 @@
+use crate::interpreter::ContextArc;
 use anyhow::Result;
 use ratatui::Frame;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::widgets::{Clear, Widget};
-use std::any::Any;
 use std::io::Stdout;
 use std::sync::{
     Arc,
@@ -139,18 +139,34 @@ pub enum LayerPosition {
 }
 
 struct Layer {
+    id: LayerId,
     view: Boxed,
     position: LayerPosition,
 }
 
+/// Identifies a single presentation, never a title or a position in the stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerId(u64);
+
+#[derive(Default)]
+pub(crate) struct Dialogs {
+    pub settings: Option<LayerId>,
+    pub help: Option<LayerId>,
+    pub fuzzy: Option<LayerId>,
+    pub console: Option<LayerId>,
+}
+
 pub struct App {
-    root: Option<Boxed>,
+    next_layer: u64,
+    pub(crate) dialogs: Dialogs,
+    pub state: super::workspace::AppState,
+    pub(crate) root: Option<super::workspace::Workspace>,
     layers: Vec<Layer>,
     global_callbacks: Vec<(Event, Callback)>,
     cb_sink: UiSink,
     cb_source: crossbeam_channel::Receiver<UiCallback>,
     wake_source: waker::WakeSource,
-    user_data: Option<Box<dyn Any>>,
+    context: Option<ContextArc>,
     screen_size: Size,
     needs_clear: bool,
     running: bool,
@@ -168,6 +184,9 @@ impl App {
         let (waker, wake_source) = waker::pair();
         Self {
             root: None,
+            state: Default::default(),
+            next_layer: 0,
+            dialogs: Dialogs::default(),
             layers: Vec::new(),
             global_callbacks: Vec::new(),
             cb_sink: UiSink {
@@ -177,7 +196,7 @@ impl App {
             },
             cb_source,
             wake_source,
-            user_data: None,
+            context: None,
             screen_size: Size::default(),
             needs_clear: false,
             running: true,
@@ -202,12 +221,12 @@ impl App {
         self.needs_clear = true;
     }
 
-    pub fn set_user_data<T: Any>(&mut self, data: T) {
-        self.user_data = Some(Box::new(data));
+    pub(crate) fn set_context(&mut self, context: ContextArc) {
+        self.context = Some(context);
     }
 
-    pub fn user_data<T: Any>(&mut self) -> Option<&mut T> {
-        self.user_data.as_mut()?.downcast_mut()
+    pub fn context(&self) -> Option<ContextArc> {
+        self.context.clone()
     }
 
     pub fn screen_size(&self) -> Size {
@@ -225,16 +244,68 @@ impl App {
 
     /// The base fullscreen view (the first `add_fullscreen_layer`).
     pub fn set_root<V: Component + 'static>(&mut self, view: V) {
-        self.root = Some(Boxed::new(view));
+        let mut root = super::workspace::Workspace::default();
+        root.layout(super::mux::Layout::leaf(view));
+        self.root = Some(root);
     }
 
-    fn push_layer(&mut self, view: Boxed, position: LayerPosition) {
+    pub fn workspace(&mut self) -> &mut super::workspace::Workspace {
+        self.root.get_or_insert_with(Default::default)
+    }
+
+    fn push_layer(&mut self, view: Boxed, position: LayerPosition) -> LayerId {
         let mut view = view;
         // Focus the new layer's first focusable widget, otherwise containers
         // keep focus on their first (often non-focusable) child and key
         // presses leak to the global shortcuts.
         view.take_focus();
-        self.layers.push(Layer { view, position });
+        self.next_layer += 1;
+        let id = LayerId(self.next_layer);
+        self.layers.push(Layer { id, view, position });
+        id
+    }
+
+    pub fn open_layer(&mut self, view: impl Component) -> LayerId {
+        self.push_layer(Boxed::new(view), LayerPosition::Center)
+    }
+
+    pub fn open_fullscreen(&mut self, view: impl Component) -> LayerId {
+        self.push_layer(Boxed::new(view), LayerPosition::FullScreen)
+    }
+
+    pub fn close_layer(&mut self, id: LayerId) -> bool {
+        let Some(index) = self.layers.iter().position(|layer| layer.id == id) else {
+            return false;
+        };
+        self.layers.remove(index);
+        true
+    }
+
+    pub fn contains_layer(&self, id: LayerId) -> bool {
+        self.layers.iter().any(|layer| layer.id == id)
+    }
+
+    pub(crate) fn deliver(&mut self) {
+        fn receive(view: &mut dyn Component) -> Option<EventResult> {
+            let mut result = view.receive();
+            if result.is_none() {
+                view.for_each_child(&mut |v| {
+                    if result.is_none() {
+                        result = receive(v);
+                    }
+                });
+            }
+            result
+        }
+        let result = self
+            .layers
+            .iter_mut()
+            .rev()
+            .find_map(|l| receive(&mut l.view))
+            .or_else(|| self.root.as_mut().and_then(|root| receive(root)));
+        if let Some(EventResult::Consumed(Some(cb))) = result {
+            cb(self);
+        }
     }
 
     pub fn add_layer<V: Component + 'static>(&mut self, view: V) {
@@ -262,47 +333,6 @@ impl App {
         self.layers.len() + self.root.is_some() as usize
     }
 
-    /// Remove the topmost layer containing a view named `name`.
-    /// Returns false if no such layer exists.
-    pub fn remove_layer_by_name(&mut self, name: &str) -> bool {
-        for i in (0..self.layers.len()).rev() {
-            let mut found = false;
-            super::component::call_on_any(self.layers[i].view.0.as_mut(), name, &mut |_| {
-                found = true;
-            });
-            if found {
-                self.layers.remove(i);
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn call_on_name<V: Component, F, R>(&mut self, name: &str, cb: F) -> Option<R>
-    where
-        F: FnOnce(&mut V) -> R,
-    {
-        let mut cb = Some(cb);
-        let mut result = None;
-        {
-            let mut visit = |comp: &mut dyn Component| {
-                if let Some(v) = comp.downcast_mut::<V>()
-                    && let Some(cb) = cb.take()
-                {
-                    result = Some(cb(v));
-                }
-            };
-            for layer in self.layers.iter_mut().rev() {
-                super::component::call_on_any(layer.view.0.as_mut(), name, &mut visit);
-            }
-            if let Some(root) = &mut self.root {
-                super::component::call_on_any(root.0.as_mut(), name, &mut visit);
-            }
-        }
-        result
-    }
-
-    /// Move focus to the named view. Returns false when not found.
     /// Reloads the focused view (`r`), returning whether it had anything to
     /// reload. Follows the focus path from the topmost layer.
     pub fn refresh_focused(&mut self) -> bool {
@@ -312,29 +342,11 @@ impl App {
         }
     }
 
-    pub fn focus_name(&mut self, name: &str) -> bool {
-        for layer in self.layers.iter_mut().rev() {
-            if layer.view.focus_name(name) {
-                return true;
-            }
+    pub fn focus_target(&mut self, id: super::FocusId) -> bool {
+        if let Some(layer) = self.layers.last_mut() {
+            return layer.view.focus_target(id);
         }
-        if let Some(root) = &mut self.root {
-            return root.focus_name(name);
-        }
-        false
-    }
-
-    /// Read-only existence check; use focus_name() to also move focus.
-    pub fn has_view(&mut self, name: &str) -> bool {
-        let mut found = false;
-        let mut visit = |_: &mut dyn Component| found = true;
-        for layer in self.layers.iter_mut().rev() {
-            super::component::call_on_any(layer.view.0.as_mut(), name, &mut visit);
-        }
-        if let Some(root) = &mut self.root {
-            super::component::call_on_any(root.0.as_mut(), name, &mut visit);
-        }
-        found
+        self.root.as_mut().is_some_and(|root| root.focus_target(id))
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
@@ -443,7 +455,7 @@ impl App {
                 changed
             }
             if let Some(root) = &mut self.root {
-                any |= sync_tree(root.0.as_mut());
+                any |= sync_tree(root);
             }
             for layer in &mut self.layers {
                 any |= sync_tree(layer.view.0.as_mut());

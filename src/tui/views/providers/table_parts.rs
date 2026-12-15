@@ -2,7 +2,7 @@ use super::{Presentation, QueryTableSpec, TableFilterParams};
 use crate::{
     interpreter::{ContextArc, TextLogArguments, options::ChDigViews},
     tui::{
-        App, Dialog, DummyView, Event, LinearLayout, NamedView, Resizable, TextView, ViewProvider,
+        App, Dialog, DummyView, Event, LinearLayout, Resizable, TextView, ViewProvider,
         actions::ActionDescription, fuzzy_actions, views::sql_query_view::Row as QueryResultRow,
         views::text_log_view::TextLogView,
     },
@@ -97,36 +97,32 @@ fn show_part_logs(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow
         map.insert(c.to_string(), r);
     });
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.lock().unwrap().options.view.clone();
     app.add_layer(Dialog::around(
         LinearLayout::vertical()
             .child(TextView::new("Logs:").center())
             .child(DummyView.fixed_height(1))
-            .child(NamedView::new(
+            .child(TextLogView::new(
                 "part_logs",
-                TextLogView::new(
-                    "part_logs",
-                    context,
-                    TextLogArguments {
-                        query_ids_subquery: None,
-                        query_ids: Some(vec![format!(
-                            "{}::{}",
-                            map["_table_uuid"].to_string(),
-                            map["name"].to_string()
-                        )]),
-                        logger_names: None,
-                        hostname: None,
-                        message_filter: None,
-                        max_level: None,
-                        limit: None,
-                        start: map["modification_time"].as_datetime().unwrap(),
-                        end: view_options.end,
-                    },
-                ),
+                context,
+                TextLogArguments {
+                    query_ids_subquery: None,
+                    query_ids: Some(vec![format!(
+                        "{}::{}",
+                        map["_table_uuid"].to_string(),
+                        map["name"].to_string()
+                    )]),
+                    logger_names: None,
+                    hostname: None,
+                    message_filter: None,
+                    max_level: None,
+                    limit: None,
+                    start: map["modification_time"].as_datetime().unwrap(),
+                    end: view_options.end,
+                },
             )),
     ));
-    app.focus_name("part_logs");
 }
 
 fn show_part_details(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {

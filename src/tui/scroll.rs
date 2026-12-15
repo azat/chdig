@@ -242,10 +242,6 @@ impl<V: Component + 'static> Component for ScrollView<V> {
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(&mut self.inner);
     }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.inner.focus_name(name)
-    }
 }
 
 pub trait Scrollable: Component + Sized {

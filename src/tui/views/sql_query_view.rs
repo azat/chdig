@@ -536,7 +536,7 @@ impl SQLQueryView {
 
     /// Completion candidates of the filter prompt (the numeric columns are
     /// told apart by the first loaded row).
-    fn filter_suggestions(&self, text: &str, cursor: usize) -> Vec<String> {
+    fn filter_columns(&self) -> Vec<(String, bool)> {
         let first = self.table.all_rows().first();
         let columns: Vec<(String, bool)> = self
             .columns
@@ -550,12 +550,7 @@ impl SQLQueryView {
                 (column.to_string(), numeric)
             })
             .collect();
-        row_filter::suggest(
-            text,
-            cursor,
-            &columns,
-            &self.map_keys(row_filter::PROFILE_EVENTS_COLUMN),
-        )
+        columns
     }
 
     pub fn set_bar_columns(&mut self, configs: Vec<BarColumnConfig>) {
@@ -873,28 +868,6 @@ impl SQLQueryView {
                 .unwrap()
                 .set_view_order_by(&on_sort_view_name, order_by.to_setting());
         });
-        let on_submit_view_name = view_name.clone();
-        table.set_on_submit(move |app: &mut App, _row, index| {
-            if index.is_none() {
-                return;
-            }
-
-            let Some((on_submit, columns, item)) = app.call_on_name(
-                &on_submit_view_name,
-                |view: &mut OnEventView<SQLQueryView>| {
-                    let view = view.get_inner_mut();
-                    let columns = view.columns.clone();
-                    let item = view.table.borrow_item(index.unwrap()).unwrap();
-                    return (view.on_submit.clone(), columns, item.clone());
-                },
-            ) else {
-                return;
-            };
-            if let Some(on_submit) = on_submit {
-                on_submit(app, columns, item);
-            }
-        });
-
         let bg_runner_cv = context.lock().unwrap().background_runner_cv.clone();
         let bg_runner_generation = context.lock().unwrap().background_runner_generation.clone();
         let mut bg_runner = BackgroundRunner::new(delay, bg_runner_cv, bg_runner_generation);
@@ -954,35 +927,54 @@ impl SQLQueryView {
 
         // Wrap with OnEventView to add '/' key binding for filtering: the
         // rows narrow while typing, Tab completes column/event names
-        let event_view = OnEventView::new(view).on_event('/', move |app: &mut App| {
-            let set_filter = |app: &mut App, view_name: &str, text: &str| {
-                app.call_on_name(view_name, |v: &mut OnEventView<SQLQueryView>| {
-                    v.get_inner_mut().set_filter(text);
-                });
+        let mut event_view = OnEventView::new(view);
+        let submit = event_view.listen(|view, index: usize| {
+            let Some(callback) = view.on_submit.clone() else {
+                return EventResult::consumed();
             };
-            let initial = app
-                .call_on_name(&view_name, |v: &mut OnEventView<SQLQueryView>| {
-                    v.get_inner_mut().filter.lock().unwrap().clone()
-                })
-                .unwrap_or_default();
-            let edit_view_name = view_name.clone();
-            let on_edit = move |app: &mut App, text: &str| set_filter(app, &edit_view_name, text);
-            let suggest_view_name = view_name.clone();
-            let suggest = Arc::new(move |app: &mut App, text: &str, cursor: usize| {
-                app.call_on_name(&suggest_view_name, |v: &mut OnEventView<SQLQueryView>| {
-                    v.get_inner_mut().filter_suggestions(text, cursor)
-                })
-                .unwrap_or_default()
-            });
-            let submit_view_name = view_name.clone();
-            let on_submit = move |app: &mut App, text: &str| {
-                log::info!("Set filter to '{}'", text);
-                set_filter(app, &submit_view_name, text);
-                app.pop_layer();
+            let Some(item) = view.table.borrow_item(index).cloned() else {
+                return EventResult::consumed();
             };
-            show_bottom_prompt_with_suggestions(app, "/", initial, on_edit, suggest, on_submit);
+            let columns = view.columns.clone();
+            EventResult::with_cb_once(move |app| callback(app, columns, item))
         });
-
+        event_view
+            .get_inner_mut()
+            .table
+            .set_on_submit(move |app, _, index| {
+                if let Some(index) = index {
+                    submit.send(app, index);
+                }
+            });
+        let filter = event_view.listen(|view, text: String| {
+            view.set_filter(&text);
+            EventResult::consumed()
+        });
+        let event_view = event_view.on_event_inner('/', move |view, _| {
+            let initial = view.filter.lock().unwrap().clone();
+            let candidates = view.filter_columns();
+            let keys = view.map_keys(row_filter::PROFILE_EVENTS_COLUMN);
+            let edit = filter.clone();
+            let submit = filter.clone();
+            Some(EventResult::with_cb_once(move |app| {
+                let suggest = Arc::new(move |_: &mut App, text: &str, cursor: usize| {
+                    row_filter::suggest(text, cursor, &candidates, &keys)
+                });
+                show_bottom_prompt_with_suggestions(
+                    app,
+                    "/",
+                    initial,
+                    move |app, text| {
+                        edit.send(app, text.to_owned());
+                    },
+                    suggest,
+                    move |app, text| {
+                        app.pop_layer();
+                        submit.send(app, text.to_owned());
+                    },
+                );
+            }))
+        });
         return Ok(event_view);
     }
 }
@@ -1033,10 +1025,6 @@ impl Component for SQLQueryView {
 
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(&mut self.table);
-    }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.table.focus_name(name)
     }
 }
 

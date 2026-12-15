@@ -1,7 +1,7 @@
 use crate::{
     interpreter::{ClickHouseAvailableQuirks, ContextArc, options::ChDigViews},
     tui::{
-        App, Event, Nameable, Navigation, Resizable, ViewProvider,
+        App, Event, Navigation, Resizable, ViewProvider,
         actions::ActionDescription,
         fuzzy_actions,
         views::sql_query_view::{Row as QueryResultRow, SQLQueryView},
@@ -20,7 +20,7 @@ impl ViewProvider for ReplicasViewProvider {
     }
 
     fn show(&self, app: &mut App, context: ContextArc, _instance: Option<&str>) {
-        if app.focus_name("replicas") {
+        if app.workspace().focus_slot("replicas") {
             return;
         }
 
@@ -106,7 +106,7 @@ impl ViewProvider for ReplicasViewProvider {
             .set_on_submit(replicas_actions_callback);
         view.get_inner_mut().set_title("Replicas");
 
-        app.present_view("replicas", view.with_name("replicas").full_screen());
+        app.present_view("replicas", view.full_screen());
     }
 }
 
@@ -136,7 +136,7 @@ fn show_replica_actions(
                 .find_map(|(c, r)| (*c == name).then(|| r.to_string()))
                 .unwrap_or_default()
         };
-        let context = app.user_data::<ContextArc>().unwrap().clone();
+        let context = app.context().unwrap();
         match selected.as_str() {
             "Show replica logs" => super::query_result_show_logs_for_row(
                 app,

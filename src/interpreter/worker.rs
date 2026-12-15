@@ -20,12 +20,10 @@ use clickhouse_rs::Block;
 use clickhouse_rs::errors::Error as ClickHouseError;
 use clickhouse_rs::types::Progress;
 
-use crate::tui::views::query_view::QueryView;
-use crate::tui::views::summary_view::SummaryView;
 use crate::tui::views::text_log_view::TextLogView;
 use crate::tui::{
-    App, Dialog, DummyView, Event as UiEvent, LinearLayout, NamedView, Navigation, OnEventView,
-    Resizable, Scrollable, TextView, UiSink,
+    App, Dialog, DummyView, Event as UiEvent, LinearLayout, Navigation, Resizable, Scrollable,
+    TextView, UiSink,
 };
 use futures::channel::mpsc;
 use futures::future::{AbortHandle, Abortable, Aborted, LocalBoxFuture};
@@ -125,7 +123,7 @@ pub enum Event {
     // [view_name, filter, limit]
     ProcessList(BlockTarget, QueriesFilter, u64),
     /// Refresh of the profile events popup: (query_id)
-    QueryProfileEvents(String),
+    QueryProfileEvents(String, crate::tui::ViewHandle<(String, Vec<Query>)>),
     // [view_name, filter, start, end, limit]
     SlowQueryLog(
         BlockTarget,
@@ -226,7 +224,7 @@ pub enum Event {
     // (database, table)
     AsynchronousInserts(String, String),
     // (content to share via pastila)
-    ShareLogs(OpaquePayload<String>),
+    ShareLogs(OpaquePayload<String>, crate::tui::LayerId),
     // (queries, query_ids, start, end)
     PerfettoExport(
         OpaquePayload<Vec<Query>>,
@@ -749,20 +747,14 @@ async fn run_event(
     if let Ok(Err(err)) = result {
         cb_sink
             .send(Box::new(move |app: &mut App| {
-                let is_paused = app
-                    .user_data::<ContextArc>()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .worker
-                    .is_paused();
+                let is_paused = app.context().unwrap().lock().unwrap().worker.is_paused();
                 if !is_paused {
                     app.toggle_pause_updates(Some("due previous errors"));
                 }
 
                 const CLICKHOUSE_ERROR_CODE_ALL_CONNECTION_TRIES_FAILED: u32 = 279;
                 let has_cluster = app
-                    .user_data::<ContextArc>()
+                    .context()
                     .unwrap()
                     .lock()
                     .unwrap()
@@ -1321,16 +1313,14 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 .await?;
             (target.deliver)(block);
         }
-        Event::QueryProfileEvents(query_id) => {
+        Event::QueryProfileEvents(query_id, target) => {
             let block = clickhouse.get_process(&query_id).await?;
             let rows = (0..block.row_count())
                 .map(|i| Query::from_clickhouse_block(&block, i, true))
                 .collect::<Result<Vec<_>>>()?;
             cb_sink
                 .send(Box::new(move |app: &mut App| {
-                    app.call_on_name("process", |view: &mut OnEventView<QueryView>| {
-                        view.get_inner_mut().update(&query_id, rows);
-                    });
+                    target.send(app, (query_id, rows));
                 }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
         }
@@ -1724,9 +1714,9 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                     };
                     cb_sink
                         .send(Box::new(move |app: &mut App| {
-                            app.call_on_name("summary", move |view: &mut SummaryView| {
+                            if let Some(view) = &mut app.workspace().summary {
                                 view.update(summary, hosts);
-                            });
+                            }
                         }))
                         .map_err(|_| anyhow!("Cannot send message to UI"))?;
                 }
@@ -1797,38 +1787,34 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
 
             cb_sink
                 .send(Box::new(move |app: &mut App| {
-                    let context = app.user_data::<ContextArc>().unwrap().clone();
+                    let context = app.context().unwrap();
                     app.add_layer(Dialog::around(
                         LinearLayout::vertical()
                             .child(TextView::new(title).center())
                             .child(DummyView.fixed_height(1))
-                            .child(NamedView::new(
+                            .child(TextLogView::new(
                                 "background_schedule_pool_logs",
-                                TextLogView::new(
-                                    "background_schedule_pool_logs",
-                                    context,
-                                    TextLogArguments {
-                                        query_ids_subquery: None,
-                                        query_ids: Some(query_ids),
-                                        logger_names: None,
-                                        hostname: None,
-                                        message_filter: None,
-                                        max_level: None,
-                                        limit: None,
-                                        start: start.into(),
-                                        end,
-                                    },
-                                ),
+                                context,
+                                TextLogArguments {
+                                    query_ids_subquery: None,
+                                    query_ids: Some(query_ids),
+                                    logger_names: None,
+                                    hostname: None,
+                                    message_filter: None,
+                                    max_level: None,
+                                    limit: None,
+                                    start: start.into(),
+                                    end,
+                                },
                             )),
                     ));
-                    app.focus_name("background_schedule_pool_logs");
                 }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
         }
         Event::TableParts(database, table) => {
             cb_sink
                 .send(Box::new(move |app: &mut App| {
-                    let context = app.user_data::<ContextArc>().unwrap().clone();
+                    let context = app.context().unwrap();
                     crate::tui::views::providers::table_parts::show_table_parts(
                         app,
                         context,
@@ -1842,7 +1828,7 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
         Event::AsynchronousInserts(database, table) => {
             cb_sink
                 .send(Box::new(move |app: &mut App| {
-                    let context = app.user_data::<ContextArc>().unwrap().clone();
+                    let context = app.context().unwrap();
                     crate::tui::views::providers::asynchronous_inserts::show_asynchronous_inserts(
                         app,
                         context,
@@ -1853,18 +1839,18 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
         }
-        Event::ShareLogs(content) => {
+        Event::ShareLogs(content, layer) => {
             // .terminal renders the ANSI colors (from LogViewBase::write_text)
             let url = pastila::upload_encrypted(&content.0, &pastila, ".terminal", |message| {
                 update_statusbar(&cb_sink, message)
             })
             .await;
-            // Remove the "Uploading logs..." dialog by name: the user may have
+            // Remove the "Uploading logs..." dialog by ID: the user may have
             // dismissed it already (its EventOwner aborts only a still-running
             // upload), and then a blind pop would remove an unrelated layer.
             cb_sink
-                .send(Box::new(|app: &mut App| {
-                    app.remove_layer_by_name("uploading_logs");
+                .send(Box::new(move |app: &mut App| {
+                    app.close_layer(layer);
                 }))
                 .unwrap_or_default();
             let url = url?;

@@ -81,10 +81,6 @@ impl<V: Component + 'static> Component for ResizedView<V> {
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(&mut self.view);
     }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.view.focus_name(name)
-    }
 }
 
 pub trait Resizable: Component + Sized {

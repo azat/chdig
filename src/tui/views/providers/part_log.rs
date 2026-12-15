@@ -6,8 +6,8 @@ use crate::{
         queries_filter::sql_quote,
     },
     tui::{
-        App, Dialog, DummyView, Event, LinearLayout, Nameable, NamedView, OnEventView, Resizable,
-        SizeConstraint, TextView, ViewProvider,
+        App, Dialog, DummyView, Event, LinearLayout, OnEventView, Resizable, SizeConstraint,
+        TextView, ViewProvider,
         actions::ActionDescription,
         fuzzy_actions,
         views::sql_query_view::{Field, Row as QueryResultRow, Unit},
@@ -224,36 +224,32 @@ fn show_part_logs(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow
         map.insert(c.to_string(), r);
     });
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.lock().unwrap().options.view.clone();
     app.add_layer(Dialog::around(
         LinearLayout::vertical()
             .child(TextView::new("Logs:").center())
             .child(DummyView.fixed_height(1))
-            .child(NamedView::new(
+            .child(TextLogView::new(
                 "part_logs",
-                TextLogView::new(
-                    "part_logs",
-                    context,
-                    TextLogArguments {
-                        query_ids_subquery: None,
-                        query_ids: Some(vec![format!(
-                            "{}::{}",
-                            map["_table_uuid"].to_string(),
-                            map["part_name"].to_string()
-                        )]),
-                        logger_names: None,
-                        hostname: None,
-                        message_filter: None,
-                        max_level: None,
-                        limit: None,
-                        start: map["event_time"].as_datetime().unwrap(),
-                        end: view_options.end,
-                    },
-                ),
+                context,
+                TextLogArguments {
+                    query_ids_subquery: None,
+                    query_ids: Some(vec![format!(
+                        "{}::{}",
+                        map["_table_uuid"].to_string(),
+                        map["part_name"].to_string()
+                    )]),
+                    logger_names: None,
+                    hostname: None,
+                    message_filter: None,
+                    max_level: None,
+                    limit: None,
+                    start: map["event_time"].as_datetime().unwrap(),
+                    end: view_options.end,
+                },
             )),
     ));
-    app.focus_name("part_logs");
 }
 
 fn show_part_details(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {
@@ -301,24 +297,25 @@ fn show_part_profile_events(app: &mut App, columns: Vec<&'static str>, row: Quer
         "{} {} profile events",
         fields["part_name"], fields["event_type"]
     ));
-    let view_name = "part_profile_events";
-    let view = OnEventView::new(table.with_name(view_name)).on_event('/', move |app| {
-        let items = items.clone();
-        crate::tui::show_bottom_prompt(app, "/", move |app, text| {
-            let filter = text.to_lowercase();
-            app.call_on_name(view_name, |table: &mut TableView<QueryResultRow, u8>| {
-                table.set_items(
-                    items
+    let mut view = OnEventView::new(table);
+    let target = view.listen(move |table, filter: String| {
+        table.set_items(
+            items
+                .iter()
+                .filter(|row| {
+                    row.0
                         .iter()
-                        .filter(|row| {
-                            row.0
-                                .iter()
-                                .any(|field| field.to_string().to_lowercase().contains(&filter))
-                        })
-                        .cloned()
-                        .collect(),
-                );
-            });
+                        .any(|field| field.to_string().to_lowercase().contains(&filter))
+                })
+                .cloned()
+                .collect(),
+        );
+        crate::tui::EventResult::consumed()
+    });
+    let view = view.on_event('/', move |app| {
+        let target = target.clone();
+        crate::tui::show_bottom_prompt(app, "/", move |app, text| {
+            target.send(app, text.to_lowercase());
             app.pop_layer();
         });
     });

@@ -3,7 +3,7 @@ use super::{Presentation, QueryTableSpec, TableFilterParams, escape_sql_string};
 use crate::{
     interpreter::{ContextArc, TextLogArguments, options::ChDigViews},
     tui::{
-        App, Dialog, Event, NamedView, Navigation, ViewProvider,
+        App, Dialog, Event, Navigation, ViewProvider,
         actions::ActionDescription,
         fuzzy_actions,
         views::sql_query_view::{Field, Row as QueryResultRow},
@@ -124,10 +124,7 @@ fn insert_log_window(start_sql: &str, end_sql: &str) -> String {
 }
 
 fn present_text_log(app: &mut App, context: ContextArc, args: TextLogArguments) {
-    let log_view = NamedView::new(
-        "asynchronous_insert_logs",
-        TextLogView::new("asynchronous_insert_logs", context, args),
-    );
+    let log_view = TextLogView::new("asynchronous_insert_logs", context, args);
     app.present_logs("asynchronous_insert_logs", "Logs:", log_view);
 }
 
@@ -138,7 +135,7 @@ fn show_logs_by_query_ids(app: &mut App, columns: Vec<&'static str>, row: QueryR
     let map = row_map(&columns, &row);
     let query_ids = entry_query_ids(&map);
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let (view_options, dbtable) = {
         let ctx = context.lock().unwrap();
         (
@@ -191,7 +188,7 @@ fn show_logs_by_query_ids(app: &mut App, columns: Vec<&'static str>, row: QueryR
 fn show_logs_by_query(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {
     let map = row_map(&columns, &row);
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let (view_options, dbtable) = {
         let ctx = context.lock().unwrap();
         (
@@ -240,7 +237,7 @@ fn show_logs_by_query(app: &mut App, columns: Vec<&'static str>, row: QueryResul
 fn show_log_entries_by_query_ids(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {
     let map = row_map(&columns, &row);
     let query_ids = entry_query_ids(&map);
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     show_asynchronous_insert_log(
         app,
         context,
@@ -256,7 +253,7 @@ fn show_log_entries_by_query_ids(app: &mut App, columns: Vec<&'static str>, row:
 fn show_log_entries_by_query(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow) {
     let map = row_map(&columns, &row);
     let query = map["query"].to_string();
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     show_asynchronous_insert_log(
         app,
         context,

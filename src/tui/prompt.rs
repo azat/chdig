@@ -1,12 +1,11 @@
 use super::app::App;
-use super::component::{Component, Nameable, OnEventView};
+use super::component::{Component, OnEventView};
 use super::edit::EditView;
 use super::event::{EventResult, Key};
 use super::linear::LinearLayout;
 use super::resize::Resizable;
 use super::style::{Color, Modifier, Style, StyledString};
 use super::text::TextView;
-use crate::interpreter::ContextArc;
 use std::sync::{Arc, Mutex};
 
 /// Completion callback of show_bottom_prompt_with_suggestions(): candidates
@@ -58,8 +57,6 @@ pub fn show_bottom_prompt_with_suggestions<E, F>(
         on_submit,
     );
 }
-
-const HINT_VIEW: &str = "bottom_prompt_hint";
 
 /// Tab completion state: the candidates for the token that was under the
 /// cursor before the first Tab (frozen while cycling, since every accepted
@@ -134,7 +131,7 @@ fn show_bottom_prompt_impl<F>(
     F: Fn(&mut App, &str) + Send + Sync + 'static,
 {
     let search_history = app
-        .user_data::<ContextArc>()
+        .context()
         .map(|context| context.lock().unwrap().search_history.clone());
 
     if let Some(history) = &search_history {
@@ -155,7 +152,8 @@ fn show_bottom_prompt_impl<F>(
             .unwrap()
             .reset(candidates, &initial, initial.len());
     }
-    let initial_hint = completion.lock().unwrap().hint();
+    let hint = super::State::new(completion.lock().unwrap().hint());
+    let edit_hint = hint.clone();
 
     let edit_completion = completion.clone();
     let edit_suggest = suggest.clone();
@@ -180,10 +178,7 @@ fn show_bottom_prompt_impl<F>(
                         .unwrap()
                         .reset(candidates, text, cursor);
                 }
-                let hint = edit_completion.lock().unwrap().hint();
-                app.call_on_name(HINT_VIEW, |view: &mut TextView| {
-                    view.set_content(hint);
-                });
+                edit_hint.set(edit_completion.lock().unwrap().hint());
             }
             if let Some(on_edit) = &on_edit {
                 on_edit(app, text);
@@ -231,12 +226,12 @@ fn show_bottom_prompt_impl<F>(
 
     let filter_bar = LinearLayout::horizontal()
         .child(prompt)
-        .child(edit_with_history.with_name("bottom_prompt").full_width())
+        .child(edit_with_history.full_width())
         .full_width()
         .fixed_height(1);
 
     if suggest.is_some() {
-        let hint = TextView::new(initial_hint).no_wrap().with_name(HINT_VIEW);
+        let hint = TextView::empty().no_wrap().bind(hint);
         let layer = LinearLayout::vertical()
             .child(hint.full_width().fixed_height(1))
             .child(filter_bar)

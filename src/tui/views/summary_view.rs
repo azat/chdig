@@ -10,7 +10,7 @@ use crate::interpreter::{
     BackgroundRunner, ContextArc, WorkerEvent,
     clickhouse::{ClickHouseHostSummary, ClickHouseServerSummary},
 };
-use crate::tui::component::{Canvas, Component, DummyView, Nameable, call_on_name};
+use crate::tui::component::{Canvas, Component, DummyView};
 use crate::tui::event::{Event, EventResult, MouseButton, MouseEvent};
 use crate::tui::linear::LinearLayout;
 use crate::tui::resize::Resizable;
@@ -67,7 +67,28 @@ struct HostRow {
     cells: Vec<StyledString>,
 }
 
+#[derive(Default)]
+struct SummaryFields {
+    uptime: crate::tui::State<StyledString>,
+    servers: crate::tui::State<StyledString>,
+    total_data: crate::tui::State<StyledString>,
+    cpu: crate::tui::State<StyledString>,
+    queries: crate::tui::State<StyledString>,
+    optional_metrics: crate::tui::State<StyledString>,
+    net_recv: crate::tui::State<StyledString>,
+    net_sent: crate::tui::State<StyledString>,
+    disk_read: crate::tui::State<StyledString>,
+    disk_write: crate::tui::State<StyledString>,
+    selected_rows: crate::tui::State<StyledString>,
+    inserted_rows: crate::tui::State<StyledString>,
+    threads: crate::tui::State<StyledString>,
+    pools: crate::tui::State<StyledString>,
+    mem: crate::tui::State<StyledString>,
+    per_host: crate::tui::State<StyledString>,
+}
+
 pub struct SummaryView {
+    fields: SummaryFields,
     context: ContextArc,
 
     prev_summary: Option<ClickHouseServerSummary>,
@@ -233,71 +254,72 @@ impl SummaryView {
                 .send(force, WorkerEvent::Summary);
         };
 
+        let fields = SummaryFields::default();
         let layout = LinearLayout::vertical()
             .child(
                 LinearLayout::horizontal()
                     .child(label("Uptime:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("uptime"))
+                    .child(TextView::empty().bind(fields.uptime.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Servers:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("servers"))
+                    .child(TextView::empty().bind(fields.servers.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Data:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("total_data"))
+                    .child(TextView::empty().bind(fields.total_data.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("CPU:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("cpu"))
+                    .child(TextView::empty().bind(fields.cpu.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Queries:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("queries"))
-                    .child(TextView::new("").with_name("optional_metrics")),
+                    .child(TextView::empty().bind(fields.queries.clone()))
+                    .child(TextView::empty().bind(fields.optional_metrics.clone())),
             )
             .child(
                 LinearLayout::horizontal()
                     .child(label("Net recv:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("net_recv"))
+                    .child(TextView::empty().bind(fields.net_recv.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Net sent:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("net_sent"))
+                    .child(TextView::empty().bind(fields.net_sent.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Read:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("disk_read"))
+                    .child(TextView::empty().bind(fields.disk_read.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Write:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("disk_write"))
+                    .child(TextView::empty().bind(fields.disk_write.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Selected rows:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("selected_rows"))
+                    .child(TextView::empty().bind(fields.selected_rows.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Inserted rows:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("inserted_rows")),
+                    .child(TextView::empty().bind(fields.inserted_rows.clone())),
             )
             .child(
                 LinearLayout::horizontal()
                     .child(label("Threads:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("threads"))
+                    .child(TextView::empty().bind(fields.threads.clone()))
                     .child(DummyView.fixed_width(1))
                     .child(label("Pools:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("pools")),
+                    .child(TextView::empty().bind(fields.pools.clone())),
             )
             .child(
                 LinearLayout::horizontal()
                     .child(label("Memory:"))
                     .child(DummyView.fixed_width(1))
-                    .child(TextView::new("").with_name("mem")),
+                    .child(TextView::empty().bind(fields.mem.clone())),
             );
 
         // The summary generation is bumped only by trigger_full_refresh(), not
@@ -320,6 +342,7 @@ impl SummaryView {
 
         Self {
             context,
+            fields,
             prev_summary: None,
             prev_update_time: None,
             layout,
@@ -356,7 +379,9 @@ impl SummaryView {
         if cap != self.last_row_cap {
             self.last_row_cap = cap;
             if self.table_shown() {
-                self.set_view_content("per_host", render_host_rows(&self.host_rows, cap));
+                self.fields
+                    .per_host
+                    .set(render_host_rows(&self.host_rows, cap));
             }
         }
     }
@@ -378,16 +403,18 @@ impl SummaryView {
     fn show_host_table(&mut self, shown: bool) {
         let present = self.layout.len() > PER_HOST_CHILD;
         if shown && !present {
+            self.fields
+                .per_host
+                .set(render_host_rows(&self.host_rows, self.last_row_cap));
             self.layout.add_child(
-                TextView::new(render_host_rows(&self.host_rows, self.last_row_cap))
+                TextView::empty()
                     .no_wrap()
-                    .with_name("per_host"),
+                    .bind(self.fields.per_host.clone()),
             );
         } else if shown {
-            self.set_view_content(
-                "per_host",
-                render_host_rows(&self.host_rows, self.last_row_cap),
-            );
+            self.fields
+                .per_host
+                .set(render_host_rows(&self.host_rows, self.last_row_cap));
         } else if present {
             self.layout.remove_child(PER_HOST_CHILD);
         }
@@ -470,16 +497,6 @@ impl SummaryView {
         rows.sort_by(|a, b| a.host.cmp(&b.host));
         self.host_rows = rows;
         self.show_host_table(self.per_host_enabled && !self.host_rows.is_empty());
-    }
-
-    pub fn set_view_content<S>(&mut self, view_name: &str, content: S)
-    where
-        S: Into<StyledString>,
-    {
-        let content = content.into();
-        call_on_name(&mut self.layout, view_name, move |view: &mut TextView| {
-            view.set_content(content);
-        });
     }
 
     /// `hosts` is None when the per-host table is off (or its query failed:
@@ -603,7 +620,7 @@ impl SummaryView {
             content.append(description);
             content.append_plain(")");
 
-            self.set_view_content("mem", content);
+            self.fields.mem.set(content);
         }
 
         {
@@ -622,7 +639,7 @@ impl SummaryView {
                 content.append_styled(spark, Color::Gray);
             }
 
-            self.set_view_content("cpu", content);
+            self.fields.cpu.set(content);
         }
 
         {
@@ -636,14 +653,14 @@ impl SummaryView {
             add_basic("TCP", summary.threads.tcp);
             add_basic("Interserver", summary.threads.interserver);
 
-            self.set_view_content(
-                "threads",
+            self.fields.threads.set(
                 format!(
                     "{} / {} ({})",
                     summary.threads.os_runnable,
                     summary.threads.os_total,
                     basic.join(", "),
-                ),
+                )
+                .into(),
             );
         }
 
@@ -670,37 +687,37 @@ impl SummaryView {
             add_pool("RemoteIO", summary.threads.pools.remote_io);
             add_pool("Queries", summary.threads.pools.queries);
 
-            self.set_view_content("pools", pools);
+            self.fields.pools.set(pools);
         }
 
-        self.set_view_content(
-            "net_recv",
+        self.fields.net_recv.set(
             format!(
                 "{}/s",
                 fmt_ref.format((summary.network.receive_bytes as f64 / update_interval) as i64)
-            ),
+            )
+            .into(),
         );
-        self.set_view_content(
-            "net_sent",
+        self.fields.net_sent.set(
             format!(
                 "{}/s",
                 fmt_ref.format((summary.network.send_bytes as f64 / update_interval) as i64)
-            ),
+            )
+            .into(),
         );
 
-        self.set_view_content(
-            "disk_read",
+        self.fields.disk_read.set(
             format!(
                 "{}/s",
                 fmt_ref.format((summary.blkdev.read_bytes as f64 / update_interval) as i64)
-            ),
+            )
+            .into(),
         );
-        self.set_view_content(
-            "disk_write",
+        self.fields.disk_write.set(
             format!(
                 "{}/s",
                 fmt_ref.format((summary.blkdev.write_bytes as f64 / update_interval) as i64)
-            ),
+            )
+            .into(),
         );
 
         let mut selected_rows = summary.rows.selected / summary.uptime.server.max(1);
@@ -719,15 +736,20 @@ impl SummaryView {
                 * 1_000_000
                 / since_prev_us;
         }
-        self.set_view_content("selected_rows", format!("{}/s", fmt_count(selected_rows)));
-        self.set_view_content("inserted_rows", format!("{}/s", fmt_count(inserted_rows)));
+        self.fields
+            .selected_rows
+            .set(format!("{}/s", fmt_count(selected_rows)).into());
+        self.fields
+            .inserted_rows
+            .set(format!("{}/s", fmt_count(inserted_rows)).into());
 
-        self.set_view_content(
-            "uptime",
-            format_duration(Duration::from_secs(summary.uptime.server)).to_string(),
+        self.fields.uptime.set(
+            format_duration(Duration::from_secs(summary.uptime.server))
+                .to_string()
+                .into(),
         );
 
-        self.set_view_content("servers", summary.servers.to_string());
+        self.fields.servers.set(summary.servers.to_string().into());
         {
             let mut content = StyledString::new();
             content.append_styled(
@@ -739,7 +761,7 @@ impl SummaryView {
                 fmt_ref.format(summary.storages.total_bytes as i64),
                 get_color_for_bytes(summary.storages.total_bytes),
             );
-            self.set_view_content("total_data", content);
+            self.fields.total_data.set(content);
         }
 
         {
@@ -754,7 +776,7 @@ impl SummaryView {
                 content.append_plain(" ");
                 content.append_styled(spark, Color::Gray);
             }
-            self.set_view_content("queries", content);
+            self.fields.queries.set(content);
         }
 
         {
@@ -848,7 +870,7 @@ impl SummaryView {
                 add_opt("DistInserts:", c);
             }
 
-            self.set_view_content("optional_metrics", opt);
+            self.fields.optional_metrics.set(opt);
         }
 
         self.prev_summary = Some(summary);

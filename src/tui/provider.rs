@@ -7,7 +7,7 @@ use crate::interpreter::{ContextArc, options::ChDigViews};
 pub trait ViewProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Name of the main widget the provider shows (`with_name`), or None when
+    /// Workspace slot for the provider's main view, or None when
     /// there is no named widget (client). Used to map a widget back to its
     /// view type (per-view config settings, layout focus). Defaults to the
     /// stable view name; MUST be overridden when the widget is named

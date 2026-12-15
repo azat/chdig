@@ -1,4 +1,4 @@
-use anyhow::{Error, Result};
+use anyhow::Result;
 use chrono::{Datelike, Duration, Timelike};
 use ratatui::layout::{Position, Rect};
 use regex::Regex;
@@ -10,10 +10,10 @@ use std::sync::Arc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::common::RelativeDateTime;
-use crate::interpreter::{ContextArc, TextLogArguments, WorkerEvent};
+use crate::interpreter::{TextLogArguments, WorkerEvent};
 use crate::model::{Model, ModelContext, ModelHandle, ModelMessage, ModelSender};
 use crate::tui::app::App;
-use crate::tui::component::{Canvas, Component, Nameable, NamedView, OnEventView};
+use crate::tui::component::{Canvas, Component, OnEventView};
 use crate::tui::dialog::Dialog;
 use crate::tui::edit::EditView;
 use crate::tui::event::{Event, EventResult, Key, MouseEvent};
@@ -1685,68 +1685,88 @@ impl Component for LogViewBase {
     }
 }
 
-fn show_options(app: &mut App) {
-    show_bottom_prompt(app, "-", |app: &mut App, text: &str| {
-        let status = app.call_on_name("logs", |base: &mut LogViewBase| match text {
-            "" => Ok(()),
-            "S" => {
-                base.requested_wrap = !base.requested_wrap;
-                base.layout(base.scroll.viewport_w);
-                Ok(())
+/// Prompts hold the originating view's weak address. Two log dialogs may
+/// be open together; the active pane is irrelevant to the reply.
+enum LogCommand {
+    ToggleWrap,
+    Search(Regex, bool),
+    Save(String),
+    Share,
+    Filter(String, Option<chrono::DateTime<chrono::Local>>),
+}
+type LogHandle = crate::tui::ViewHandle<LogCommand>;
+
+impl LogViewBase {
+    fn command(&mut self, message: LogCommand) -> EventResult {
+        match message {
+            LogCommand::ToggleWrap => {
+                self.requested_wrap = !self.requested_wrap;
+                self.layout(self.scroll.viewport_w);
             }
-            _ => Err(Error::msg(format!("Invalid options: {text}"))),
-        });
+            LogCommand::Search(regex, forward) => {
+                self.search_regex = Some(regex);
+                self.matched_row = None;
+                self.matched_col = None;
+                self.matched_len = 0;
+                self.search(forward);
+            }
+            LogCommand::Save(path) => {
+                let reader = self.reader();
+                return EventResult::with_cb_once(move |app| save_file(app, reader, path));
+            }
+            LogCommand::Share => {
+                let reader = self.reader();
+                return EventResult::with_cb_once(move |app| share_logs(app, reader));
+            }
+            LogCommand::Filter(id, _) if id.is_empty() => self.filter(false, None),
+            LogCommand::Filter(id, adjacent) => {
+                let Some(filter) = self.filter_identifiers.get(&id).cloned() else {
+                    return EventResult::with_cb_once(move |app| {
+                        app.add_layer(Dialog::info(format!("Unknown identifier: {id}")))
+                    });
+                };
+                if let Some(time) = adjacent {
+                    self.filter(false, None);
+                    return EventResult::with_cb_once(move |app| show_adjacent(app, time, filter));
+                }
+                self.filter(false, Some(filter));
+            }
+        }
+        EventResult::consumed()
+    }
+}
+
+fn show_options(app: &mut App, target: LogHandle) {
+    show_bottom_prompt(app, "-", move |app: &mut App, text: &str| {
         app.pop_layer();
-        if let Some(Err(err)) = status {
-            app.add_layer(Dialog::info(err.to_string()));
+        match text {
+            "" => (),
+            "S" => {
+                target.send(app, LogCommand::ToggleWrap);
+            }
+            _ => app.add_layer(Dialog::info(format!("Invalid options: {text}"))),
         }
     });
 }
 
-fn search_prompt_impl(app: &mut App, forward: bool) {
-    show_bottom_prompt(app, "/", move |app: &mut App, text: &str| {
-        let re = match Regex::new(text) {
-            Ok(re) => re,
-            Err(err) => {
-                app.pop_layer();
-                app.add_layer(Dialog::info(format!("Invalid regex: {err}")));
-                return;
-            }
-        };
-        app.call_on_name("logs", |base: &mut LogViewBase| {
-            base.search_regex = Some(re);
-            base.matched_row = None;
-            base.matched_col = None;
-            base.matched_len = 0;
-            base.search(forward);
-        });
+fn search_prompt(app: &mut App, target: LogHandle, forward: bool) {
+    show_bottom_prompt(app, "/", move |app, text| {
         app.pop_layer();
+        match Regex::new(text) {
+            Ok(regex) => {
+                target.send(app, LogCommand::Search(regex, forward));
+            }
+            Err(error) => app.add_layer(Dialog::info(format!("Invalid regex: {error}"))),
+        }
     });
 }
 
-fn search_prompt_forward(app: &mut App) {
-    search_prompt_impl(app, /* forward= */ true);
-}
-
-fn search_prompt_reverse(app: &mut App) {
-    search_prompt_impl(app, /* forward= */ false);
-}
-
-fn save_file_impl(app: &mut App) {
-    let file_path = app
-        .call_on_name("save_file_path", |view: &mut EditView| view.get_content())
-        .unwrap_or_default();
-    app.pop_layer();
-
+fn save_file(app: &mut App, content: LogContent, file_path: String) {
     if file_path.trim().is_empty() {
         app.add_layer(Dialog::info("File path cannot be empty"));
         return;
     }
 
-    let Some(content) = app.call_on_name("logs", |base: &mut LogViewBase| base.reader()) else {
-        app.add_layer(Dialog::info("Error: Could not access log content"));
-        return;
-    };
     let sink = app.cb_sink().clone();
     crate::model::background(move || {
         let save = || -> Result<()> {
@@ -1762,23 +1782,25 @@ fn save_file_impl(app: &mut App) {
     });
 }
 
-fn show_save_prompt(app: &mut App) {
-    let view = EditView::new()
-        .on_submit(|app: &mut App, _| save_file_impl(app))
-        .with_name("save_file_path")
-        .min_width(40);
+fn show_save_prompt(app: &mut App, target: LogHandle) {
+    let path = crate::tui::State::default();
+    let view = EditView::new().bind(path.clone()).min_width(40);
+    let save = move |app: &mut App| {
+        app.pop_layer();
+        target.send(app, LogCommand::Save(path.get()));
+    };
     app.add_layer(
-        Dialog::around(view)
+        Dialog::around(crate::tui::submit_on_enter(view, save.clone()))
             .title("Save logs to file")
-            .button("Save", save_file_impl)
+            .button("Save", save)
             .button("Cancel", |app: &mut App| {
                 app.pop_layer();
             }),
     );
 }
 
-fn show_share_prompt(app: &mut App) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+fn show_share_prompt(app: &mut App, target: LogHandle) {
+    let context = app.context().unwrap();
 
     let dialog = Dialog::text(format!(
         "Share logs to {} with end-to-end encryption?",
@@ -1786,229 +1808,147 @@ fn show_share_prompt(app: &mut App) {
     ))
     .title("Share Logs")
     .button("Share (encrypted)", move |app: &mut App| {
-        let context = context.clone();
         app.pop_layer();
-
-        let Some(content) = app.call_on_name("logs", |base: &mut LogViewBase| base.reader()) else {
-            app.add_layer(Dialog::info("Error: Could not access log content"));
-            return;
-        };
-        if content.visible_log_count() == 0 {
-            app.add_layer(Dialog::info("No logs to share"));
-            return;
-        }
-
-        let owner = context.lock().unwrap().worker.event_owner();
-        let request = Arc::downgrade(&owner);
-        let sink = app.cb_sink().clone();
-        crate::model::background(move || {
-            let mut buffer = Vec::new();
-            let result = content
-                .write_text(&mut buffer, true, || request.strong_count() == 0)
-                .and_then(|_| Ok(String::from_utf8(buffer)?));
-            let Some(owner) = request.upgrade() else {
-                return;
-            };
-            match result {
-                Ok(text) => context.lock().unwrap().worker.send_owned(
-                    &owner,
-                    true,
-                    WorkerEvent::ShareLogs(text.into()),
-                ),
-                Err(error) => {
-                    let _ = sink.send(Box::new(move |app| {
-                        if request.upgrade().is_some() {
-                            app.remove_layer_by_name("uploading_logs");
-                            app.add_layer(Dialog::info(format!("Error reading logs: {error}")));
-                        }
-                    }));
-                }
-            }
-        });
-
-        // The dialog holds the upload's EventOwner (captured by the
-        // Cancel callback): dropping the layer on any dismissal path
-        // (Cancel/Esc/q) aborts the queued or in-flight upload.
-        app.add_layer(
-            Dialog::text("Uploading logs...")
-                .title("Please wait")
-                .button("Cancel", move |app: &mut App| {
-                    let _ = &owner;
-                    app.pop_layer();
-                })
-                .with_name("uploading_logs"),
-        );
+        target.send(app, LogCommand::Share);
     })
-    .button("Cancel", |app: &mut App| {
+    .button("Cancel", |app| {
         app.pop_layer();
     });
-
     app.add_layer(dialog);
 }
 
-fn toggle_filter_mode_and_prompt(app: &mut App) {
-    app.call_on_name("logs", |base: &mut LogViewBase| {
-        base.filter(!base.identifiers, None);
-    });
-
-    let should_show_prompt = app
-        .call_on_name("logs", |base: &mut LogViewBase| base.identifiers)
-        .unwrap_or(false);
-
-    if should_show_prompt {
-        let apply_filter = move |app: &mut App, text: &str| {
-            let identifier = text.trim().to_string();
-            app.pop_layer();
-
-            if identifier.is_empty() {
-                app.call_on_name("logs", |base: &mut LogViewBase| {
-                    base.filter(false, None);
-                });
-                return;
-            }
-
-            let filter_result = app.call_on_name("logs", |base: &mut LogViewBase| {
-                if let Some(filter_type) = base.filter_identifiers.get(&identifier) {
-                    base.filter(false, Some(filter_type.clone()));
-                    Ok(())
-                } else {
-                    Err(format!("Unknown identifier: {}", identifier))
-                }
-            });
-
-            if let Some(Err(msg)) = filter_result {
-                app.add_layer(Dialog::info(msg));
-            }
-        };
-        show_bottom_prompt(app, "identifier:", apply_filter);
+fn share_logs(app: &mut App, content: LogContent) {
+    let context = app.context().unwrap();
+    if content.visible_log_count() == 0 {
+        app.add_layer(Dialog::info("No logs to share"));
+        return;
     }
+
+    let owner = context.lock().unwrap().worker.event_owner();
+    let request = Arc::downgrade(&owner);
+    // The dialog owns cancellation during both formatting and upload.
+    let layer = app.open_layer(
+        Dialog::text("Uploading logs...")
+            .title("Please wait")
+            .button("Cancel", move |app| {
+                let _ = &owner;
+                app.pop_layer();
+            }),
+    );
+    let sink = app.cb_sink().clone();
+    crate::model::background(move || {
+        let mut buffer = Vec::new();
+        let result = content
+            .write_text(&mut buffer, true, || request.strong_count() == 0)
+            .and_then(|_| Ok(String::from_utf8(buffer)?));
+        let Some(owner) = request.upgrade() else {
+            return;
+        };
+        match result {
+            Ok(text) => context.lock().unwrap().worker.send_owned(
+                &owner,
+                true,
+                WorkerEvent::ShareLogs(text.into(), layer),
+            ),
+            Err(error) => {
+                let _ = sink.send(Box::new(move |app| {
+                    if request.upgrade().is_some() {
+                        app.close_layer(layer);
+                        app.add_layer(Dialog::info(format!("Error reading logs: {error}")));
+                    }
+                }));
+            }
+        }
+    });
 }
 
-fn show_filtered_logs_popup(app: &mut App) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
-
-    // Ensure filter mode is active and identifiers are extracted
-    app.call_on_name("logs", |base: &mut LogViewBase| {
-        if !base.identifiers {
-            base.filter(true, None);
-        }
+fn filter_prompt(
+    app: &mut App,
+    target: LogHandle,
+    adjacent: Option<chrono::DateTime<chrono::Local>>,
+) {
+    show_bottom_prompt(app, "identifier:", move |app, text| {
+        app.pop_layer();
+        target.send(app, LogCommand::Filter(text.trim().to_owned(), adjacent));
     });
+}
 
-    // Get current log entry's timestamp for time range calculation
-    let log_time = app.call_on_name("logs", |base: &mut LogViewBase| {
-        let top_row = base.scroll.offset_y;
-
-        if let Some((log_idx, _)) = base.display_row_to_log(top_row) {
-            return base.with_visible_log(log_idx, |log| log.event_time_microseconds);
-        }
-        None
-    });
-
-    let Some(Some(event_time)) = log_time else {
-        app.add_layer(Dialog::info("No log entry at current position"));
-        return;
-    };
-
-    // Calculate time range: ±1 minute from the log entry
+fn show_adjacent(
+    app: &mut App,
+    event_time: chrono::DateTime<chrono::Local>,
+    filter_type: FilterType,
+) {
+    let context = app.context().unwrap();
     let start = event_time - Duration::try_minutes(1).unwrap();
     let end = event_time + Duration::try_minutes(1).unwrap();
-
-    let apply_adjacent_filter = move |app: &mut App, text: &str| {
-        let identifier = text.trim().to_string();
-
-        if identifier.is_empty() {
-            return;
-        }
-
-        // Get the filter type for this identifier
-        let filter_info = app.call_on_name("logs", |base: &mut LogViewBase| {
-            let selected = base.filter_identifiers.get(&identifier).cloned();
-            base.filter(false, None);
-            selected
-        });
-
-        let Some(Some(filter_type)) = filter_info else {
-            app.add_layer(Dialog::info(format!("Unknown identifier: {}", identifier)));
-            return;
-        };
-
-        // Build TextLogArguments based on filter type
-        let (title, args) = match filter_type {
-            FilterType::HostName(hostname) => (
-                format!("Logs for host: {}", hostname),
-                TextLogArguments {
-                    query_ids_subquery: None,
-                    query_ids: None,
-                    logger_names: None,
-                    hostname: Some(hostname),
-                    message_filter: None,
-                    max_level: None,
-                    limit: None,
-                    start,
-                    end: RelativeDateTime::from(end),
-                },
-            ),
-            FilterType::QueryId(query_id) => (
-                format!("Logs for query: {}", query_id),
-                TextLogArguments {
-                    query_ids_subquery: None,
-                    query_ids: Some(vec![query_id]),
-                    logger_names: None,
-                    hostname: None,
-                    message_filter: None,
-                    max_level: None,
-                    limit: None,
-                    start,
-                    end: RelativeDateTime::from(end),
-                },
-            ),
-            FilterType::LoggerName(logger_name) => (
-                format!("Logs for logger: {}", logger_name),
-                TextLogArguments {
-                    query_ids_subquery: None,
-                    query_ids: None,
-                    logger_names: Some(vec![logger_name]),
-                    hostname: None,
-                    message_filter: None,
-                    max_level: None,
-                    limit: None,
-                    start,
-                    end: RelativeDateTime::from(end),
-                },
-            ),
-            FilterType::Level(level) => (
-                format!("Logs with level <= {}", level),
-                TextLogArguments {
-                    query_ids_subquery: None,
-                    query_ids: None,
-                    logger_names: None,
-                    hostname: None,
-                    message_filter: None,
-                    max_level: Some(level),
-                    limit: None,
-                    start,
-                    end: RelativeDateTime::from(end),
-                },
-            ),
-        };
-
-        app.pop_layer();
-
-        app.add_layer(
-            Dialog::around(
-                TextLogView::new("filtered_logs", context.clone(), args)
-                    .with_name("filtered_logs")
-                    .full_screen(),
-            )
-            .title(title),
-        );
+    // Build TextLogArguments based on filter type
+    let (title, args) = match filter_type {
+        FilterType::HostName(hostname) => (
+            format!("Logs for host: {}", hostname),
+            TextLogArguments {
+                query_ids_subquery: None,
+                query_ids: None,
+                logger_names: None,
+                hostname: Some(hostname),
+                message_filter: None,
+                max_level: None,
+                limit: None,
+                start,
+                end: RelativeDateTime::from(end),
+            },
+        ),
+        FilterType::QueryId(query_id) => (
+            format!("Logs for query: {}", query_id),
+            TextLogArguments {
+                query_ids_subquery: None,
+                query_ids: Some(vec![query_id]),
+                logger_names: None,
+                hostname: None,
+                message_filter: None,
+                max_level: None,
+                limit: None,
+                start,
+                end: RelativeDateTime::from(end),
+            },
+        ),
+        FilterType::LoggerName(logger_name) => (
+            format!("Logs for logger: {}", logger_name),
+            TextLogArguments {
+                query_ids_subquery: None,
+                query_ids: None,
+                logger_names: Some(vec![logger_name]),
+                hostname: None,
+                message_filter: None,
+                max_level: None,
+                limit: None,
+                start,
+                end: RelativeDateTime::from(end),
+            },
+        ),
+        FilterType::Level(level) => (
+            format!("Logs with level <= {}", level),
+            TextLogArguments {
+                query_ids_subquery: None,
+                query_ids: None,
+                logger_names: None,
+                hostname: None,
+                message_filter: None,
+                max_level: Some(level),
+                limit: None,
+                start,
+                end: RelativeDateTime::from(end),
+            },
+        ),
     };
 
-    show_bottom_prompt(app, "(popup) identifier:", apply_adjacent_filter);
+    app.add_layer(
+        Dialog::around(TextLogView::new("filtered_logs", context.clone(), args).full_screen())
+            .title(title),
+    );
 }
 
 pub struct LogView {
-    inner_view: OnEventView<NamedView<LogViewBase>>,
+    inner_view: OnEventView<LogViewBase>,
 }
 
 impl LogView {
@@ -2058,11 +1998,8 @@ impl LogView {
             search_id: 0,
             sink,
         };
-        // NOTE: we cannot pass mutable ref to view in search_prompt callback, sigh.
-        let v = v.with_name("logs");
-
-        fn scroll(v: &mut NamedView<LogViewBase>, e: &Event) -> Option<EventResult> {
-            let base = v.get_mut();
+        fn scroll(v: &mut LogViewBase, e: &Event) -> Option<EventResult> {
+            let base = v;
             // A manual movement supersedes a still-running search: never
             // jump back to its match after the user has left the position.
             base.search_id += 1;
@@ -2070,8 +2007,8 @@ impl LogView {
             return Some(base.scroll_on_event(e));
         }
 
-        fn pin_to_tail(v: &mut NamedView<LogViewBase>) -> Option<EventResult> {
-            let base = v.get_mut();
+        fn pin_to_tail(v: &mut LogViewBase) -> Option<EventResult> {
+            let base = v;
             base.search_id += 1;
             base.matched_row = None;
             base.scroll.strategy = ScrollStrategy::StickToBottom;
@@ -2079,17 +2016,25 @@ impl LogView {
             Some(EventResult::consumed())
         }
 
-        let v = OnEventView::new(v)
+        let mut v = OnEventView::new(v);
+        let command = v.listen(LogViewBase::command);
+        let options = command.clone();
+        let forward = command.clone();
+        let reverse = command.clone();
+        let save = command.clone();
+        let share = command.clone();
+        let filter = command.clone();
+        let v = v
             .on_pre_event_inner(Key::PageUp, scroll)
             .on_pre_event_inner(Key::PageDown, scroll)
             .on_pre_event_inner(Key::Left, |v, _| {
-                let base = v.get_mut();
+                let base = v;
                 base.matched_row = None;
                 base.seek_columns(false);
                 Some(EventResult::consumed())
             })
             .on_pre_event_inner(Key::Right, |v, _| {
-                let base = v.get_mut();
+                let base = v;
                 base.matched_row = None;
                 base.seek_columns(true);
                 Some(EventResult::consumed())
@@ -2102,30 +2047,47 @@ impl LogView {
             .on_pre_event_inner(Key::Home, scroll)
             .on_pre_event_inner(Key::End, |v, _| pin_to_tail(v))
             .on_pre_event_inner('G', |v, _| pin_to_tail(v))
-            .on_event_inner('-', |_, _| Some(EventResult::with_cb(show_options)))
-            .on_event_inner('/', |_, _| {
-                Some(EventResult::with_cb(search_prompt_forward))
-            })
-            .on_event_inner('?', |_, _| {
-                Some(EventResult::with_cb(search_prompt_reverse))
-            })
+            .on_event('-', move |app| show_options(app, options.clone()))
+            .on_event('/', move |app| search_prompt(app, forward.clone(), true))
+            .on_event('?', move |app| search_prompt(app, reverse.clone(), false))
             .on_event_inner('n', |v, _| {
-                let base = v.get_mut();
+                let base = v;
                 base.search(true);
                 Some(EventResult::consumed())
             })
             .on_event_inner('N', |v, _| {
-                let base = v.get_mut();
+                let base = v;
                 base.search(false);
                 Some(EventResult::consumed())
             })
-            .on_event_inner('s', |_, _| Some(EventResult::with_cb(show_save_prompt)))
-            .on_event_inner('S', |_, _| Some(EventResult::with_cb(show_share_prompt)))
-            .on_event_inner(Event::CtrlChar('f'), |_, _| {
-                Some(EventResult::with_cb(toggle_filter_mode_and_prompt))
+            .on_event('s', move |app| show_save_prompt(app, save.clone()))
+            .on_event('S', move |app| show_share_prompt(app, share.clone()))
+            .on_event_inner(Event::CtrlChar('f'), move |base, _| {
+                base.filter(!base.identifiers, None);
+                if !base.identifiers {
+                    return Some(EventResult::consumed());
+                }
+                let target = filter.clone();
+                Some(EventResult::with_cb_once(move |app| {
+                    filter_prompt(app, target, None)
+                }))
             })
-            .on_event_inner(Event::CtrlChar('s'), |_, _| {
-                Some(EventResult::with_cb(show_filtered_logs_popup))
+            .on_event_inner(Event::CtrlChar('s'), move |base, _| {
+                let time = base
+                    .display_row_to_log(base.scroll.offset_y)
+                    .and_then(|(i, _)| base.with_visible_log(i, |e| e.event_time_microseconds));
+                let Some(time) = time else {
+                    return Some(EventResult::with_cb(|app| {
+                        app.add_layer(Dialog::info("No log entry at current position"))
+                    }));
+                };
+                if !base.identifiers {
+                    base.filter(true, None);
+                }
+                let target = command.clone();
+                Some(EventResult::with_cb_once(move |app| {
+                    filter_prompt(app, target, Some(time))
+                }))
             });
 
         let log_view = LogView { inner_view: v };
@@ -2153,10 +2115,6 @@ impl Component for LogView {
 
     fn for_each_child(&mut self, f: &mut dyn FnMut(&mut dyn Component)) {
         f(&mut self.inner_view);
-    }
-
-    fn focus_name(&mut self, name: &str) -> bool {
-        self.inner_view.focus_name(name)
     }
 }
 

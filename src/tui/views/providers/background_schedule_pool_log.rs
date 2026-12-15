@@ -2,7 +2,7 @@ use super::{Presentation, QueryTableSpec, TableFilterParams};
 use crate::{
     interpreter::{ContextArc, TextLogArguments, options::ChDigViews},
     tui::{
-        App, Dialog, DummyView, LinearLayout, NamedView, Resizable, TextView, ViewProvider,
+        App, Dialog, DummyView, LinearLayout, Resizable, TextView, ViewProvider,
         views::sql_query_view::Row as QueryResultRow, views::text_log_view::TextLogView,
     },
 };
@@ -134,33 +134,29 @@ fn show_task_logs(app: &mut App, columns: Vec<&'static str>, row: QueryResultRow
         return;
     }
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.clone().lock().unwrap().options.view.clone();
 
     app.add_layer(Dialog::around(
         LinearLayout::vertical()
             .child(TextView::new(format!("Logs for {} ({})", log_name, query_id)).center())
             .child(DummyView.fixed_height(1))
-            .child(NamedView::new(
+            .child(TextLogView::new(
                 "background_task_logs",
-                TextLogView::new(
-                    "background_task_logs",
-                    context,
-                    TextLogArguments {
-                        query_ids_subquery: None,
-                        query_ids: Some(vec![query_id]),
-                        logger_names: None,
-                        hostname: None,
-                        message_filter: None,
-                        max_level: None,
-                        limit: None,
-                        start: view_options.start.into(),
-                        end: view_options.end,
-                    },
-                ),
+                context,
+                TextLogArguments {
+                    query_ids_subquery: None,
+                    query_ids: Some(vec![query_id]),
+                    logger_names: None,
+                    hostname: None,
+                    message_filter: None,
+                    max_level: None,
+                    limit: None,
+                    start: view_options.start.into(),
+                    end: view_options.end,
+                },
             )),
     ));
-    app.focus_name("background_task_logs");
 }
 
 pub fn show_background_schedule_pool_log(

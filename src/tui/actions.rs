@@ -57,11 +57,16 @@ pub struct GlobalAction {
     pub callback: GlobalActionCallback,
 }
 
+/// A menu captures the original action, not the current focus. Dropping the
+/// owning view invalidates every copy, including those held by open menus.
+#[derive(Clone)]
 pub struct ViewAction {
-    /// Name of the view the action belongs to (actions of several live views
-    /// can coexist, each view drops only its own).
-    pub owner: Arc<str>,
-    /// The callback lives only in the owning view's OnEventView handler;
-    /// menus trigger it by replaying `description.event`.
     pub description: ActionDescription,
+    pub(crate) target: super::ViewHandle<()>,
+}
+
+impl ViewAction {
+    pub fn invoke(&self, app: &mut App) {
+        self.target.send(app, ());
+    }
 }

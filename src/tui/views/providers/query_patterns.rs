@@ -2,8 +2,7 @@ use super::query_patterns_metrics::{self, METRICS, Metric};
 use crate::{
     interpreter::{ContextArc, options::ChDigViews},
     tui::{
-        App, Event, Nameable, Navigation, OnEventView, Resizable, ViewProvider,
-        fuzzy_select_strings,
+        App, Event, Navigation, OnEventView, Resizable, ViewProvider, fuzzy_select_strings,
         style::Color,
         views::sql_query_view::{Row as QueryResultRow, SQLQueryView},
     },
@@ -173,7 +172,7 @@ fn open_last_queries_for_hash(app: &mut App, columns: Vec<&'static str>, row: Qu
         return;
     }
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let provider = {
         let mut ctx = context.lock().unwrap();
         *ctx.queries_filter("last_query_log").lock().unwrap() = hash;
@@ -184,8 +183,8 @@ fn open_last_queries_for_hash(app: &mut App, columns: Vec<&'static str>, row: Qu
     context.lock().unwrap().trigger_view_refresh();
 }
 
-fn cycle_metric(app: &mut App) {
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+fn cycle_metric(app: &mut App, target: &crate::tui::ViewHandle<()>) {
+    let context = app.context().unwrap();
     let next = {
         let mut ctx = context.lock().unwrap();
         let idx = METRICS
@@ -197,7 +196,7 @@ fn cycle_metric(app: &mut App) {
         next
     };
     log::trace!("Query patterns metric switched to {}", next.key);
-    apply_metric_change(app, context);
+    target.send(app, ());
 }
 
 // Point the displayed `total`/`heatmap` columns at the metric's data and set
@@ -211,34 +210,23 @@ fn configure_metric(v: &mut SQLQueryView, metric: &Metric) {
     v.set_column_title("total", metric.label);
 }
 
-fn apply_metric_change(app: &mut App, context: ContextArc) {
-    let metric = context.lock().unwrap().query_patterns_metric;
-    // All metrics are already in the result set: re-source and re-derive
-    // client-side instead of re-querying.
-    app.call_on_name(VIEW_NAME, |v: &mut OnEventView<SQLQueryView>| {
-        let v = v.get_inner_mut();
-        configure_metric(v, metric);
-        v.recompute_derived();
-    });
-}
-
-fn show_metric_picker(app: &mut App) {
+fn show_metric_picker(app: &mut App, target: crate::tui::ViewHandle<()>) {
     let items: Vec<(String, String)> = METRICS
         .iter()
         .map(|m| (m.label.to_string(), m.key.to_string()))
         .collect();
-    fuzzy_select_strings(app, "Select metric", items, |app, key| {
+    fuzzy_select_strings(app, "Select metric", items, move |app, key| {
         let Some(metric) = query_patterns_metrics::find(&key) else {
             return;
         };
-        let context = app.user_data::<ContextArc>().unwrap().clone();
+        let context = app.context().unwrap();
         context.lock().unwrap().query_patterns_metric = metric;
-        apply_metric_change(app, context);
+        target.send(app, ());
     });
 }
 
 fn show_query_patterns(app: &mut App, context: ContextArc) {
-    if app.focus_name(VIEW_NAME) {
+    if app.workspace().focus_slot(VIEW_NAME) {
         return;
     }
     build_and_install(app, context);
@@ -291,9 +279,16 @@ fn build_and_install(app: &mut App, context: ContextArc) {
         vec![Color::Green, Color::Yellow, Color::Magenta, Color::Red],
     );
 
-    let wrapped = OnEventView::new(view.with_name(VIEW_NAME).full_screen())
-        .on_event(Event::Char('m'), show_metric_picker)
-        .on_event(Event::Char(' '), cycle_metric);
-
+    let target = view.listen(move |v, ()| {
+        configure_metric(v, context.lock().unwrap().query_patterns_metric);
+        v.recompute_derived();
+        crate::tui::EventResult::consumed()
+    });
+    let picker = target.clone();
+    let wrapped = OnEventView::new(view.full_screen())
+        .on_event(Event::Char('m'), move |app| {
+            show_metric_picker(app, picker.clone())
+        })
+        .on_event(Event::Char(' '), move |app| cycle_metric(app, &target));
     app.present_view(VIEW_NAME, wrapped);
 }

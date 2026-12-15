@@ -2,7 +2,7 @@ use super::{Presentation, QueryTableSpec, TableFilterParams};
 use crate::{
     interpreter::{ContextArc, TextLogArguments, options::ChDigViews},
     tui::{
-        App, Event, NamedView, Navigation, ViewProvider, actions::ActionDescription, fuzzy_actions,
+        App, Event, Navigation, ViewProvider, actions::ActionDescription, fuzzy_actions,
         views::sql_query_view::Row as QueryResultRow, views::text_log_view::TextLogView,
     },
 };
@@ -115,29 +115,26 @@ fn show_flush_logs(app: &mut App, columns: Vec<&'static str>, row: QueryResultRo
         .collect::<Vec<_>>();
     query_ids.dedup();
 
-    let context = app.user_data::<ContextArc>().unwrap().clone();
+    let context = app.context().unwrap();
     let view_options = context.lock().unwrap().options.view.clone();
     // The query context is created before the entry lands in the queue, so its
     // first log lines precede event_time.
     let start = map["event_time"].as_datetime().unwrap() - Duration::try_seconds(1).unwrap();
 
-    let log_view = NamedView::new(
+    let log_view = TextLogView::new(
         "asynchronous_insert_flush_logs",
-        TextLogView::new(
-            "asynchronous_insert_flush_logs",
-            context,
-            TextLogArguments {
-                query_ids: Some(query_ids),
-                query_ids_subquery: None,
-                logger_names: None,
-                hostname: None,
-                message_filter: None,
-                max_level: None,
-                limit: None,
-                start,
-                end: view_options.end,
-            },
-        ),
+        context,
+        TextLogArguments {
+            query_ids: Some(query_ids),
+            query_ids_subquery: None,
+            logger_names: None,
+            hostname: None,
+            message_filter: None,
+            max_level: None,
+            limit: None,
+            start,
+            end: view_options.end,
+        },
     );
     app.present_logs("asynchronous_insert_flush_logs", "Logs:", log_view);
 }

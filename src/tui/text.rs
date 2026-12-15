@@ -7,6 +7,8 @@ use super::style::{Style, StyledString};
 /// Styled text block with wrapping (cursive's TextView).
 #[derive(Default)]
 pub struct TextView {
+    binding: Option<super::State<StyledString>>,
+    seen: Option<u64>,
     content: StyledString,
     align: Alignment,
     style: Style,
@@ -17,6 +19,8 @@ impl TextView {
     pub fn new(content: impl Into<StyledString>) -> Self {
         Self {
             content: content.into(),
+            binding: None,
+            seen: None,
             align: Alignment::Left,
             style: Style::default(),
             wrap: true,
@@ -25,6 +29,19 @@ impl TextView {
 
     pub fn empty() -> Self {
         Self::new("")
+    }
+
+    pub fn bind(mut self, state: super::State<StyledString>) -> Self {
+        self.binding = Some(state);
+        self.read_binding();
+        self
+    }
+    fn read_binding(&mut self) {
+        if let Some(state) = &self.binding
+            && let Some(value) = state.read_changed(&mut self.seen)
+        {
+            self.content = value;
+        }
     }
 
     pub fn center(mut self) -> Self {
@@ -67,10 +84,12 @@ impl TextView {
 
 impl Component for TextView {
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, _focused: bool) {
+        self.read_binding();
         self.paragraph().render(area, canvas.buf);
     }
 
     fn required_size(&mut self, max: Size) -> Size {
+        self.read_binding();
         let width = (self.content.width() as u16).min(max.width);
         let height = if self.wrap && width > 0 {
             self.paragraph().line_count(width) as u16

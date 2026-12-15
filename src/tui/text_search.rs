@@ -3,7 +3,7 @@ use ratatui::text::{Line, Span};
 use regex::Regex;
 
 use super::app::App;
-use super::component::{Canvas, Component, Nameable, NamedView};
+use super::component::{Canvas, Component};
 use super::dialog::Dialog;
 use super::event::{Event, EventResult, Key, MouseEvent};
 use super::prompt::show_bottom_prompt;
@@ -15,8 +15,7 @@ use super::style::{Row, StyledString, invert_style, print_line, row_width, wrap_
 /// search needs the display-row mapping that wrapping produces.
 pub struct TextSearchView {
     content: StyledString,
-    /// Own name, to reach the view from the search prompt callback
-    name: String,
+    search: super::Inbox<(Regex, bool)>,
     /// `content` wrapped to `width`
     rows: Vec<Row>,
     width: u16,
@@ -32,10 +31,10 @@ pub struct TextSearchView {
 }
 
 impl TextSearchView {
-    pub fn new(name: &str, content: impl Into<StyledString>) -> NamedView<Self> {
-        let view = Self {
+    pub fn new(content: impl Into<StyledString>) -> Self {
+        Self {
             content: content.into(),
-            name: name.to_string(),
+            search: Default::default(),
             rows: Vec::new(),
             width: 0,
             draw_width: 0,
@@ -44,8 +43,7 @@ impl TextSearchView {
             regex: None,
             matched_row: None,
             scroll_to_match: false,
-        };
-        view.with_name(name)
+        }
     }
 
     fn wrap(&mut self, width: u16) {
@@ -117,9 +115,9 @@ impl TextSearchView {
     }
 
     fn prompt(&self, forward: bool) -> EventResult {
-        let name = self.name.clone();
+        let target = self.search.handle();
         EventResult::with_cb(move |app: &mut App| {
-            let name = name.clone();
+            let target = target.clone();
             let prefix = if forward { "/" } else { "?" };
             show_bottom_prompt(app, prefix, move |app: &mut App, text: &str| {
                 let regex = match Regex::new(text) {
@@ -130,13 +128,8 @@ impl TextSearchView {
                         return;
                     }
                 };
-                let found = app.call_on_name(&name, |view: &mut TextSearchView| {
-                    view.set_search(regex, forward)
-                });
                 app.pop_layer();
-                if found == Some(false) {
-                    app.add_layer(Dialog::info("Pattern not found"));
-                }
+                target.send(app, (regex, forward));
             });
         })
     }
@@ -185,6 +178,14 @@ impl TextSearchView {
 }
 
 impl Component for TextSearchView {
+    fn receive(&mut self) -> Option<EventResult> {
+        let (regex, forward) = self.search.take()?;
+        Some(if self.set_search(regex, forward) {
+            EventResult::consumed()
+        } else {
+            EventResult::with_cb(|app| app.add_layer(Dialog::info("Pattern not found")))
+        })
+    }
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, _focused: bool) {
         self.viewport = area.height.max(1) as usize;
         self.wrap(area.width);
@@ -303,18 +304,17 @@ mod tests {
         view.draw(&mut canvas, area, true);
     }
 
-    fn view(lines: usize) -> NamedView<TextSearchView> {
+    fn view(lines: usize) -> TextSearchView {
         let content = (0..lines)
             .map(|i| format!("line{}", i))
             .collect::<Vec<_>>()
             .join("\n");
-        TextSearchView::new("t", content)
+        TextSearchView::new(content)
     }
 
     #[test]
     fn test_scroll() {
-        let mut named = view(10);
-        let view = named.get_mut();
+        let view = &mut view(10);
         draw(view, 10, 3);
 
         assert!(view.on_event(&Event::Key(Key::PageDown)).is_consumed());
@@ -329,8 +329,7 @@ mod tests {
 
     #[test]
     fn test_search_scrolls_to_the_match() {
-        let mut named = view(10);
-        let view = named.get_mut();
+        let view = &mut view(10);
         draw(view, 10, 3);
 
         assert!(view.set_search(Regex::new("line8").unwrap(), true));
@@ -343,8 +342,7 @@ mod tests {
 
     #[test]
     fn test_search_wraps_around() {
-        let mut named = view(10);
-        let view = named.get_mut();
+        let view = &mut view(10);
         draw(view, 10, 3);
 
         assert!(view.set_search(Regex::new("line1").unwrap(), true));
@@ -359,8 +357,7 @@ mod tests {
     /// The row indices the search works with are those of the wrapped text.
     #[test]
     fn test_search_over_wrapped_rows() {
-        let mut named = TextSearchView::new("t", "aaaabbbbcccc\nzz");
-        let view = named.get_mut();
+        let view = &mut TextSearchView::new("aaaabbbbcccc\nzz");
         draw(view, 4, 10);
 
         assert_eq!(view.rows.len(), 4);
