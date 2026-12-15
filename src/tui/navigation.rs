@@ -546,7 +546,7 @@ impl Navigation for App {
 
         text.append_plain(format!(
             "\nIssues and suggestions: {homepage}/issues",
-            homepage = env!("CARGO_PKG_HOMEPAGE")
+            homepage = env!("CARGO_PKG_REPOSITORY")
         ));
 
         self.dialogs.help = Some(self.open_layer(Dialog::info(text)));
