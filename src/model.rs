@@ -58,6 +58,18 @@ pub struct ModelContext<'a> {
 }
 
 impl ModelContext<'_> {
+    /// Drive model operations directly in tests, without a runtime or view.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> ModelContext<'static> {
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        static REVISION: AtomicU64 = AtomicU64::new(0);
+        ModelContext {
+            closed: &OPEN,
+            revision: &REVISION,
+            expected: None,
+        }
+    }
+
     /// Mutations are cancelled only on close. A derived calculation may also
     /// yield to newer input; periodic forced publication prevents starvation.
     pub fn cancelled(&self) -> bool {

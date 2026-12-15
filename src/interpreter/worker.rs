@@ -27,7 +27,7 @@ use crate::tui::{
     App, Dialog, DummyView, Event as UiEvent, LinearLayout, NamedView, Navigation, OnEventView,
     Resizable, Scrollable, TextView, UiSink,
 };
-use futures::channel::{mpsc, oneshot};
+use futures::channel::mpsc;
 use futures::future::{AbortHandle, Abortable, Aborted, LocalBoxFuture};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, SinkExt, StreamExt};
@@ -143,7 +143,11 @@ pub enum Event {
         u64,
     ),
     // (view_name, args)
-    TextLog(Arc<str>, TextLogArguments),
+    TextLog(
+        Arc<str>,
+        crate::tui::views::log_view::LogTarget,
+        TextLogArguments,
+    ),
     // [type, start, end, target pane slot (a view named like this shows the
     // result; None - the ad-hoc "flamelens" slot)]
     ServerFlameGraph(
@@ -1344,43 +1348,19 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 .await?;
             (target.deliver)(block);
         }
-        Event::TextLog(view_name, args) => {
+        Event::TextLog(_, target, args) => {
             let mut new_batch = true;
             let result = clickhouse
                 .get_query_logs(&args, async |block| {
-                    let is_new_batch = std::mem::take(&mut new_batch);
-                    let (ack_tx, ack_rx) = oneshot::channel::<bool>();
-                    let view_name = view_name.clone();
-                    let sent = cb_sink.send(Box::new(move |app: &mut App| {
-                        let ret = app.call_on_name(&view_name, move |view: &mut TextLogView| {
-                            view.update(block, is_new_batch)
-                        });
-                        let ok = match ret {
-                            Some(Ok(())) => true,
-                            Some(Err(err)) => {
-                                app.add_layer(Dialog::info(err.to_string()));
-                                false
-                            }
-                            // The view is gone, stop the fetch
-                            None => false,
-                        };
-                        ack_tx.send(ok).ok();
-                    }));
-                    // cb_sink is unbounded: wait for the UI to consume the block
-                    // before pulling the next one, otherwise the whole result
-                    // could pile up in the UI channel anyway.
-                    sent.is_ok() && ack_rx.await.unwrap_or(false)
+                    if block.row_count() == 0 {
+                        return true;
+                    }
+                    target.append(block, std::mem::take(&mut new_batch)).await
                 })
                 .await;
             // Even a failed fetch ends the loading state
             // (the error will be reported separately)
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    app.call_on_name(&view_name, |view: &mut TextLogView| {
-                        view.finish_loading();
-                    });
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            target.finish();
             result?;
         }
         Event::ServerFlameGraph(trace_type, start, end, target) => {
