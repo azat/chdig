@@ -328,7 +328,23 @@ impl PartialEq<Query> for Query {
     }
 }
 
-impl TableViewItem<QueriesColumn> for Query {
+/// Projection-specific fields live here so filtering, selecting and changing
+/// hostname prefixes never copy the SQL text, settings or profile events.
+#[derive(Clone)]
+struct QueryRow {
+    query: Arc<Query>,
+    display_host_name: Option<String>,
+    selection: bool,
+}
+
+impl std::ops::Deref for QueryRow {
+    type Target = Query;
+    fn deref(&self) -> &Query {
+        &self.query
+    }
+}
+
+impl TableViewItem<QueriesColumn> for QueryRow {
     fn to_column(&self, column: QueriesColumn) -> String {
         let formatter = SizeFormatter::new()
             .with_base(Base::Base2)
@@ -462,7 +478,7 @@ impl TableViewItem<QueriesColumn> for Query {
     }
 }
 
-impl TableRow for Query {
+impl TableRow for QueryRow {
     type Key = QueryKey;
     fn key(&self) -> QueryKey {
         query_key(self)
@@ -483,10 +499,12 @@ impl ModelMessage for QueriesMessage {
     }
 }
 
+type QuerySet = Arc<HashMap<QueryKey, Arc<Query>>>;
+
 struct QueriesModel {
     table: TableModel<QueriesColumn>,
-    items: Arc<HashMap<QueryKey, Query>>,
-    rows: Option<Arc<Vec<Query>>>,
+    items: QuerySet,
+    rows: Option<Arc<Vec<QueryRow>>>,
     loaded: bool,
     query_id: Option<String>,
     selected: Arc<HashSet<QueryKey>>,
@@ -496,9 +514,9 @@ struct QueriesModel {
 }
 
 struct QueriesSnapshot {
-    table: TableSnapshot<Query, QueriesColumn>,
+    table: TableSnapshot<QueryRow, QueriesColumn>,
     // Actions on distributed queries need the hidden shards as well.
-    items: Arc<HashMap<QueryKey, Query>>,
+    items: QuerySet,
 }
 
 impl Model for QueriesModel {
@@ -539,8 +557,8 @@ impl Model for QueriesModel {
 pub struct QueriesView {
     context: ContextArc,
     model: ModelHandle<QueriesModel>,
-    table: TableView<Query, QueriesColumn>,
-    items: Arc<HashMap<QueryKey, Query>>,
+    table: TableView<QueryRow, QueriesColumn>,
+    items: QuerySet,
     // For show only specific query
     query_id: Option<String>,
     // For multi selection
@@ -593,21 +611,31 @@ impl QueriesModel {
             queries_sum_profile_events(&mut items);
         }
 
-        self.items = Arc::new(items);
+        self.items = Arc::new(
+            items
+                .into_iter()
+                .map(|(key, query)| (key, Arc::new(query)))
+                .collect(),
+        );
         self.loaded = true;
 
         return Ok(());
     }
 
-    fn visible_queries(&self, ctx: &ModelContext<'_>) -> Result<Vec<Query>> {
+    fn visible_queries(&self, ctx: &ModelContext<'_>) -> Result<Vec<QueryRow>> {
+        let project = |key: &QueryKey, query: &Arc<Query>| QueryRow {
+            query: query.clone(),
+            selection: self.selected.contains(key),
+            display_host_name: None,
+        };
         let mut items = Vec::new();
         if let Some(query_id) = &self.query_id {
-            for (i, query) in self.items.values().enumerate() {
+            for (i, (key, query)) in self.items.iter().enumerate() {
                 if i % 256 == 0 {
                     ctx.check()?;
                 }
                 if query.initial_query_id == *query_id {
-                    items.push(query.clone());
+                    items.push(project(key, query));
                 }
             }
         } else {
@@ -616,7 +644,7 @@ impl QueriesModel {
                 query_ids.insert(&query.query_id);
             }
 
-            for (i, query) in self.items.values().enumerate() {
+            for (i, (key, query)) in self.items.iter().enumerate() {
                 if i % 256 == 0 {
                     ctx.check()?;
                 }
@@ -631,7 +659,7 @@ impl QueriesModel {
                 if !self.parsed_filter.matches(query) {
                     continue;
                 }
-                items.push(query.clone());
+                items.push(project(key, query));
             }
         }
 
@@ -661,9 +689,6 @@ impl QueriesModel {
             }
         }
 
-        for item in &mut items {
-            item.selection = self.selected.contains(&query_key(item));
-        }
         Ok(items)
     }
 }
@@ -744,7 +769,7 @@ impl QueriesView {
             .table
             .borrow_item(item_index)
             .ok_or(Error::msg("No such row anymore"))?;
-        return Ok(item.clone());
+        return Ok(item.query.as_ref().clone());
     }
 
     fn get_query_ids(&self) -> Result<(Vec<String>, DateTime<Local>, Option<DateTime<Local>>)> {
@@ -938,7 +963,7 @@ impl QueriesView {
                 .items
                 .values()
                 .filter(|q| self.selected_query_ids.contains(&query_key(q)))
-                .cloned()
+                .map(|q| q.as_ref().clone())
                 .collect();
 
             if queries.is_empty() {
@@ -1084,7 +1109,12 @@ impl QueriesView {
     }
 
     fn action_select_all(&mut self) -> Result<Option<EventResult>> {
-        let keys: Vec<QueryKey> = self.table.borrow_items().iter().map(query_key).collect();
+        let keys: Vec<QueryKey> = self
+            .table
+            .borrow_items()
+            .iter()
+            .map(TableRow::key)
+            .collect();
 
         // Toggle: if all visible rows are already selected, deselect them
         if !keys.is_empty() && keys.iter().all(|k| self.selected_query_ids.contains(k)) {
@@ -1313,7 +1343,7 @@ impl QueriesView {
             .items
             .values()
             .filter(|q| query_ids_set.contains(&q.query_id))
-            .cloned()
+            .map(|q| q.as_ref().clone())
             .collect();
 
         let mut context_locked = self.context.lock().unwrap();
@@ -1843,7 +1873,7 @@ impl QueriesView {
             let ctx = context.lock().unwrap();
             (ctx.options.clickhouse.cluster.is_some(), ctx.selected_host.clone())
         };
-        let mut table = TableView::<Query, QueriesColumn>::new();
+        let mut table = TableView::<QueryRow, QueriesColumn>::new();
         // The columns the table got (a configured one may be inapplicable)
         let mut added: Vec<QueriesColumn> = Vec::new();
         let mut add = |col: QueriesColumn, label: &str, width: ColumnWidth| {

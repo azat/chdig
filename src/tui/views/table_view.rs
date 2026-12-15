@@ -1746,6 +1746,42 @@ mod tests {
             .column(SimpleColumn::Name, "Name", |c| c.width_percent(20))
     }
 
+    impl TableRow for SimpleItem {
+        type Key = String;
+        fn key(&self) -> String {
+            self.name.clone()
+        }
+    }
+
+    #[test]
+    fn prepared_table_follows_selection_at_publication() {
+        let ctx = crate::model::ModelContext::for_test();
+        let mut table = setup_test_table();
+        let mut model = table.table_model();
+        let rows = Arc::new(
+            ["a", "b", "c"]
+                .map(|s| SimpleItem { name: s.into() })
+                .to_vec(),
+        );
+        model.order = Some((SimpleColumn::Name, Ordering::Less));
+        table.set_snapshot(model.snapshot(rows.clone(), |_| true, &ctx).unwrap());
+        table.set_selected_row(0);
+        model.order = Some((SimpleColumn::Name, Ordering::Greater));
+        let next = model
+            .snapshot(rows.clone(), |r| r.name != "a", &ctx)
+            .unwrap();
+        // A movement while the model was busy must take precedence over the
+        // selection at submission time. Hidden rows do not count for End.
+        table.set_selected_row(2);
+        table.set_snapshot(next);
+        assert_eq!(table.row(), Some(0));
+        assert_eq!(table.item(), Some(2));
+        assert_eq!(table.len(), 2);
+        table.on_event(&Event::Key(Key::End));
+        assert_eq!(table.item(), Some(1));
+        assert!(Arc::ptr_eq(&table.items, &rows));
+    }
+
     #[test]
     fn should_insert_into_existing_table() {
         let mut simple_table = setup_test_table();
