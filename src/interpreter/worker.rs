@@ -20,7 +20,6 @@ use clickhouse_rs::Block;
 use clickhouse_rs::errors::Error as ClickHouseError;
 use clickhouse_rs::types::Progress;
 
-use crate::tui::views::queries_view::QueriesView;
 use crate::tui::views::query_view::QueryView;
 use crate::tui::views::summary_view::SummaryView;
 use crate::tui::views::text_log_view::TextLogView;
@@ -124,12 +123,12 @@ impl std::fmt::Debug for BlockTarget {
 #[derive(Debug, Clone)]
 pub enum Event {
     // [view_name, filter, limit]
-    ProcessList(Arc<str>, QueriesFilter, u64),
+    ProcessList(BlockTarget, QueriesFilter, u64),
     /// Refresh of the profile events popup: (query_id)
     QueryProfileEvents(String),
     // [view_name, filter, start, end, limit]
     SlowQueryLog(
-        Arc<str>,
+        BlockTarget,
         QueriesFilter,
         RelativeDateTime,
         RelativeDateTime,
@@ -137,7 +136,7 @@ pub enum Event {
     ),
     // [view_name, filter, start, end, limit]
     LastQueryLog(
-        Arc<str>,
+        BlockTarget,
         QueriesFilter,
         RelativeDateTime,
         RelativeDateTime,
@@ -240,10 +239,10 @@ impl Event {
         match self {
             // Per-view keys: views in several panes update concurrently,
             // one shared capacity-1 channel would drop their updates.
-            Event::ProcessList(view_name, ..) => format!("ProcessList({})", view_name),
+            Event::ProcessList(target, ..) => format!("ProcessList({})", target.name),
             Event::QueryProfileEvents(..) => "QueryProfileEvents".to_string(),
-            Event::SlowQueryLog(view_name, ..) => format!("SlowQueryLog({})", view_name),
-            Event::LastQueryLog(view_name, ..) => format!("LastQueryLog({})", view_name),
+            Event::SlowQueryLog(target, ..) => format!("SlowQueryLog({})", target.name),
+            Event::LastQueryLog(target, ..) => format!("LastQueryLog({})", target.name),
             Event::TextLog(view_name, ..) => format!("TextLog({})", view_name),
             // Per-target-pane keys for the same reason (a layout can hold
             // several flamegraph panes); None = the ad-hoc "flamelens" slot
@@ -1314,20 +1313,11 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
     let selected_host = context.lock().unwrap().selected_host.clone();
 
     match event {
-        Event::ProcessList(view_name, filter, limit) => {
+        Event::ProcessList(target, filter, limit) => {
             let block = clickhouse
                 .get_processlist(filter, limit, selected_host.as_ref())
                 .await?;
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    app.call_on_name_or_render_error(
-                        &view_name,
-                        move |view: &mut OnEventView<QueriesView>| {
-                            return view.get_inner_mut().update(block);
-                        },
-                    );
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            (target.deliver)(block);
         }
         Event::QueryProfileEvents(query_id) => {
             let block = clickhouse.get_process(&query_id).await?;
@@ -1342,35 +1332,17 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 }))
                 .map_err(|_| anyhow!("Cannot send message to UI"))?;
         }
-        Event::SlowQueryLog(view_name, filter, start, end, limit) => {
+        Event::SlowQueryLog(target, filter, start, end, limit) => {
             let block = clickhouse
                 .get_slow_query_log(&filter, start, end, limit, selected_host.as_ref())
                 .await?;
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    app.call_on_name_or_render_error(
-                        &view_name,
-                        move |view: &mut OnEventView<QueriesView>| {
-                            return view.get_inner_mut().update(block);
-                        },
-                    );
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            (target.deliver)(block);
         }
-        Event::LastQueryLog(view_name, filter, start, end, limit) => {
+        Event::LastQueryLog(target, filter, start, end, limit) => {
             let block = clickhouse
                 .get_last_query_log(&filter, start, end, limit, selected_host.as_ref())
                 .await?;
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    app.call_on_name_or_render_error(
-                        &view_name,
-                        move |view: &mut OnEventView<QueriesView>| {
-                            return view.get_inner_mut().update(block);
-                        },
-                    );
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            (target.deliver)(block);
         }
         Event::TextLog(view_name, args) => {
             let mut new_batch = true;
