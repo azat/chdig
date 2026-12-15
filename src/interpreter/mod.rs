@@ -6,6 +6,7 @@ mod context;
 pub mod debug_metrics;
 mod query;
 mod worker;
+pub(crate) use worker::BlockTarget;
 // only functions
 pub mod flamegraph;
 pub mod options;

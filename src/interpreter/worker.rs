@@ -22,7 +22,6 @@ use clickhouse_rs::types::Progress;
 
 use crate::tui::views::queries_view::QueriesView;
 use crate::tui::views::query_view::QueryView;
-use crate::tui::views::sql_query_view::SQLQueryView;
 use crate::tui::views::summary_view::SummaryView;
 use crate::tui::views::text_log_view::TextLogView;
 use crate::tui::{
@@ -97,6 +96,29 @@ pub enum FlamegraphSource {
     },
     StackTrace(Option<Vec<String>>),
     Jemalloc,
+}
+
+/// A request name is only a scheduling key. Delivery goes straight to the
+/// originating model's weak sender, even if a pane name has been reused.
+#[derive(Clone)]
+pub struct BlockTarget {
+    name: Arc<str>,
+    deliver: Arc<dyn Fn(Columns) + Send + Sync>,
+}
+
+impl BlockTarget {
+    pub fn new(name: Arc<str>, deliver: impl Fn(Columns) + Send + Sync + 'static) -> Self {
+        Self {
+            name,
+            deliver: Arc::new(deliver),
+        }
+    }
+}
+
+impl std::fmt::Debug for BlockTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.name.fmt(f)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -185,7 +207,7 @@ pub enum Event {
     },
     // (view_name, query); the name is Arc<str> since dialog views get
     // per-filter generated names (not 'static)
-    SQLQuery(Arc<str>, String),
+    SQLQuery(BlockTarget, String),
     // (title, query returning (bucket UInt32, value Float64), number of buckets, time range label)
     ShowChart(String, String, u32, String),
     // (log_name, database, table, start, end)
@@ -255,7 +277,7 @@ impl Event {
             Event::ExplainPlanIndexes(..) => "ExplainPlanIndexes".to_string(),
             Event::ShowCreateTable(..) => "ShowCreateTable".to_string(),
             Event::LoadTableCatalog { .. } => "LoadTableCatalog".to_string(),
-            Event::SQLQuery(view_name, _query) => format!("SQLQuery({})", view_name),
+            Event::SQLQuery(target, _query) => format!("SQLQuery({})", target.name),
             Event::ShowChart(title, ..) => format!("ShowChart({})", title),
             Event::BackgroundSchedulePoolLogs(..) => "BackgroundSchedulePoolLogs".to_string(),
             Event::TableParts(..) => "TableParts".to_string(),
@@ -1766,24 +1788,9 @@ async fn process_event(context: ContextArc, event: Event, need_clear: &mut bool)
                 }
             }
         }
-        Event::SQLQuery(view_name, query) => {
+        Event::SQLQuery(target, query) => {
             let block = clickhouse.execute(query.as_str()).await?;
-            cb_sink
-                .send(Box::new(move |app: &mut App| {
-                    log::trace!(
-                        "Updating {} (with block of {} rows)",
-                        view_name,
-                        block.row_count()
-                    );
-                    // TODO: update specific view (can we accept type somehow in the enum?)
-                    app.call_on_name_or_render_error(
-                        &view_name,
-                        move |view: &mut OnEventView<SQLQueryView>| {
-                            return view.get_inner_mut().update(block);
-                        },
-                    );
-                }))
-                .map_err(|_| anyhow!("Cannot send message to UI"))?;
+            (target.deliver)(block);
         }
         Event::ShowChart(title, query, buckets, range_label) => {
             let block = clickhouse.execute(query.as_str()).await?;

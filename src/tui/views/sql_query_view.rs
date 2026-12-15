@@ -15,13 +15,16 @@ use crate::interpreter::{
     options::OrderBy,
     profile_event_unit,
 };
+use crate::model::{Model, ModelContext, ModelHandle, ModelMessage};
 use crate::tui::app::App;
 use crate::tui::component::{Canvas, Component, OnEventView};
 use crate::tui::event::{Event, EventResult};
 use crate::tui::prompt::show_bottom_prompt_with_suggestions;
 use crate::tui::style::{Color, StyledString};
 use crate::tui::views::row_filter::{self, RowFilter};
-use crate::tui::views::table_view::{TableView, TableViewItem};
+use crate::tui::views::table_view::{
+    TableModel, TableRow, TableSnapshot, TableView, TableViewItem,
+};
 use chrono::{DateTime, Local};
 use chrono_tz::Tz;
 use clickhouse_rs::types::SqlType;
@@ -194,6 +197,18 @@ impl PartialEq<Row> for Row {
     }
 }
 
+impl TableRow for Row {
+    type Key = String;
+    fn key(&self) -> String {
+        // Include field types and boundaries (formatted display values can
+        // round numbers and are not unique).
+        format!(
+            "{:?}",
+            self.1.iter().map(|&i| &self.0[i]).collect::<Vec<_>>()
+        )
+    }
+}
+
 impl TableViewItem<u8> for Row {
     fn to_column(&self, column: u8) -> String {
         return self.0[column as usize].to_string();
@@ -269,23 +284,12 @@ pub(crate) fn field_to_f64(field: &Field) -> f64 {
 }
 
 pub struct SQLQueryView {
-    context: ContextArc,
+    model: ModelHandle<SQLQueryModel>,
     table: TableView<Row, u8>,
-
-    // Indices of columns to compare for PartialEq
-    columns_to_compare: Vec<usize>,
     columns: Vec<&'static str>,
     on_submit: Option<RowCallback>,
-
-    // Store all items and filter
-    all_items: Vec<Row>,
     filter: Arc<Mutex<String>>,
-
-    bar_columns: Vec<BarColumnConfig>,
-    color_scale: Option<ColorScaleConfig>,
-    heatmap_column: Option<HeatmapColumnConfig>,
-    value_units: Vec<(&'static str, Unit)>,
-    value_sources: Vec<(&'static str, &'static str)>,
+    map_keys: Arc<HashMap<&'static str, Vec<String>>>,
 
     /// Shared with the refresh callback, see set_query()
     query: Arc<Mutex<String>>,
@@ -295,26 +299,128 @@ pub struct SQLQueryView {
     bg_runner: BackgroundRunner,
 }
 
+enum SQLMessage {
+    Data(Columns),
+    Filter(String),
+    Sort(u8, Ordering),
+    Select(Option<(&'static str, String)>),
+    Bars(Vec<BarColumnConfig>),
+    Colors(ColorScaleConfig),
+    Heatmap(HeatmapColumnConfig),
+    Unit(&'static str, Unit),
+    Source(&'static str, &'static str),
+    Recompute,
+}
+
+impl ModelMessage for SQLMessage {
+    type Key = std::mem::Discriminant<Self>;
+    fn key(&self) -> Option<Self::Key> {
+        match self {
+            Self::Source(..) | Self::Unit(..) => None,
+            _ => Some(std::mem::discriminant(self)),
+        }
+    }
+}
+
+struct SQLQueryModel {
+    table: TableModel<u8>,
+    columns_to_compare: Vec<usize>,
+    columns: Vec<&'static str>,
+    all_items: Arc<Vec<Row>>,
+    map_keys: Arc<HashMap<&'static str, Vec<String>>>,
+    filter: String,
+    select: Option<(&'static str, String)>,
+    no_color: bool,
+    dirty: bool,
+    bar_columns: Vec<BarColumnConfig>,
+    color_scale: Option<ColorScaleConfig>,
+    heatmap_column: Option<HeatmapColumnConfig>,
+    value_units: Vec<(&'static str, Unit)>,
+    value_sources: Vec<(&'static str, &'static str)>,
+}
+
+struct SQLSnapshot {
+    table: TableSnapshot<Row, u8>,
+    map_keys: Arc<HashMap<&'static str, Vec<String>>>,
+    selection: Option<((&'static str, String), usize)>,
+}
+
+impl Model for SQLQueryModel {
+    type Message = SQLMessage;
+    type Snapshot = SQLSnapshot;
+    fn update(&mut self, message: SQLMessage, ctx: &ModelContext<'_>) -> Result<()> {
+        match message {
+            SQLMessage::Data(block) => self.decode(block, ctx)?,
+            SQLMessage::Filter(filter) => {
+                self.filter = filter;
+                return Ok(());
+            }
+            SQLMessage::Sort(col, order) => {
+                self.table.order = Some((col, order));
+                return Ok(());
+            }
+            SQLMessage::Select(select) => {
+                self.select = select;
+                return Ok(());
+            }
+            SQLMessage::Bars(config) => self.bar_columns = config,
+            SQLMessage::Colors(config) => self.color_scale = Some(config),
+            SQLMessage::Heatmap(config) => self.heatmap_column = Some(config),
+            SQLMessage::Unit(column, unit) => {
+                self.value_units.retain(|(c, _)| *c != column);
+                self.value_units.push((column, unit));
+            }
+            SQLMessage::Source(dst, src) => {
+                self.value_sources.retain(|(d, _)| *d != dst);
+                self.value_sources.push((dst, src));
+            }
+            SQLMessage::Recompute => (),
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn snapshot(&mut self, ctx: &ModelContext<'_>) -> Result<SQLSnapshot> {
+        if self.dirty {
+            self.recompute_derived();
+            self.dirty = false;
+        }
+        let filter = RowFilter::parse(&self.filter, &self.columns, |column| {
+            self.value_units
+                .iter()
+                .find(|(c, _)| *c == column)
+                .map(|(_, unit)| *unit)
+        });
+        let table = self.table.snapshot(
+            self.all_items.clone(),
+            |row| filter.is_empty() || filter.matches(&row.0),
+            ctx,
+        )?;
+        let selection = self.select.as_ref().and_then(|(column, value)| {
+            let i = self.columns.iter().position(|c| c == column)?;
+            let pos = table.position(|row| row.0[i].to_string() == *value)?;
+            Some(((*column, value.clone()), pos))
+        });
+        Ok(SQLSnapshot {
+            table,
+            selection,
+            map_keys: self.map_keys.clone(),
+        })
+    }
+}
+
 impl SQLQueryView {
     /// Keys of a Map column (e.g. `_profile_events`) over the loaded rows,
     /// sorted.
     pub fn map_keys(&self, column: &str) -> Vec<String> {
-        let Some(index) = self.columns.iter().position(|c| *c == column) else {
-            return Vec::new();
-        };
-        let mut keys = std::collections::BTreeSet::new();
-        for row in &self.all_items {
-            if let Some(Field::UInt64Map(map)) = row.0.get(index) {
-                keys.extend(map.keys().cloned());
-            }
-        }
-        keys.into_iter().collect()
+        self.map_keys.get(column).cloned().unwrap_or_default()
     }
 
     /// Replaces the query (same columns) and refreshes right away.
     pub fn set_query(&mut self, query: String) {
         *self.query.lock().unwrap() = query;
         self.pending_selection = None;
+        self.model.send(SQLMessage::Select(None));
         self.bg_runner.schedule();
     }
 
@@ -323,24 +429,43 @@ impl SQLQueryView {
     /// in flight, so it is not dropped on a miss).
     pub fn select_on_update(&mut self, column: &'static str, value: String) {
         self.pending_selection = Some((column, value));
+        self.model
+            .send(SQLMessage::Select(self.pending_selection.clone()));
     }
 
     pub fn set_title<S: Into<String>>(&mut self, title: S) {
         self.table.set_title(title);
     }
 
-    pub fn update(&mut self, block: Columns) -> Result<()> {
-        let mut items = Vec::new();
+    pub fn recompute_derived(&mut self) {
+        self.model.send(SQLMessage::Recompute);
+    }
+}
 
-        for i in 0..block.row_count() {
-            let mut row = Row::default();
-            for &column in &self.columns {
-                let sql_column = block
+impl SQLQueryModel {
+    fn decode(&mut self, block: Columns, ctx: &ModelContext<'_>) -> Result<()> {
+        let mut items = Vec::with_capacity(block.row_count());
+        let mut keys = HashMap::<_, std::collections::BTreeSet<String>>::new();
+        let columns = self
+            .columns
+            .iter()
+            .map(|&column| {
+                let col = block
                     .columns()
                     .iter()
                     .find(|c| c.name() == column)
-                    .ok_or(anyhow!("Cannot get {} column", column))?;
-                let field = match sql_column.sql_type() {
+                    .ok_or_else(|| anyhow!("Cannot get {} column", column))?;
+                Ok((column, col.sql_type()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for i in 0..block.row_count() {
+            if i % 1024 == 0 {
+                ctx.check()?;
+            }
+            let mut row = Row::default();
+            for &(column, ref ty) in &columns {
+                let field = match ty {
                     SqlType::Float64 => Field::Float64(block.get::<_, _>(i, column)?),
                     SqlType::Float32 => Field::Float32(block.get::<_, _>(i, column)?),
                     SqlType::UInt64 => Field::UInt64(block.get::<_, _>(i, column)?),
@@ -365,28 +490,21 @@ impl SQLQueryView {
                     // String, LowCardinality(String), Enum8/16 and UUID all render as text
                     _ => Field::String(column_as_string(&block, i, column)?),
                 };
+                if let Field::UInt64Map(map) = &field {
+                    keys.entry(column).or_default().extend(map.keys().cloned());
+                }
                 row.0.push(field);
             }
             row.1 = self.columns_to_compare.clone();
             items.push(row);
         }
 
-        // Store all items, then derive the displayed columns and apply filtering.
-        self.all_items = items;
-        self.recompute_derived();
-
-        if let Some((column, value)) = &self.pending_selection
-            && let Some(column) = self.columns.iter().position(|c| c == column)
-            && let Some(index) = self
-                .table
-                .borrow_items()
-                .iter()
-                .position(|row| row.0.get(column).is_some_and(|f| f.to_string() == *value))
-        {
-            self.table.set_selected_item(index);
-            self.pending_selection = None;
-        }
-
+        self.all_items = Arc::new(items);
+        self.map_keys = Arc::new(
+            keys.into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+        );
         return Ok(());
     }
 
@@ -400,40 +518,19 @@ impl SQLQueryView {
         self.compute_bars();
         self.compute_colors();
         self.compute_heatmaps();
-        self.apply_filter();
     }
+}
 
-    fn apply_filter(&mut self) {
-        let filter_text = self.filter.lock().unwrap().clone();
-        let filter = RowFilter::parse(&filter_text, &self.columns, |column| {
-            self.value_units
-                .iter()
-                .find(|(c, _)| *c == column)
-                .map(|(_, unit)| *unit)
-        });
-
-        let filtered_items: Vec<Row> = if filter.is_empty() {
-            self.all_items.clone()
-        } else {
-            self.all_items
-                .iter()
-                .filter(|row| filter.matches(&row.0))
-                .cloned()
-                .collect()
-        };
-
-        self.table.set_items_stable(filtered_items);
-    }
-
+impl SQLQueryView {
     fn set_filter(&mut self, text: &str) {
         *self.filter.lock().unwrap() = text.to_string();
-        self.apply_filter();
+        self.model.send(SQLMessage::Filter(text.to_owned()));
     }
 
     /// Completion candidates of the filter prompt (the numeric columns are
     /// told apart by the first loaded row).
     fn filter_suggestions(&self, text: &str, cursor: usize) -> Vec<String> {
-        let first = self.all_items.first();
+        let first = self.table.all_rows().first();
         let columns: Vec<(String, bool)> = self
             .columns
             .iter()
@@ -455,15 +552,15 @@ impl SQLQueryView {
     }
 
     pub fn set_bar_columns(&mut self, configs: Vec<BarColumnConfig>) {
-        self.bar_columns = configs;
+        self.model.send(SQLMessage::Bars(configs));
     }
 
     pub fn set_color_log_scale(&mut self, column: &'static str, palette: Vec<Color>) {
-        self.color_scale = Some((column, palette));
+        self.model.send(SQLMessage::Colors((column, palette)));
     }
 
     pub fn set_heatmap_column(&mut self, heatmap: &'static str, values: &'static str) {
-        self.heatmap_column = Some((heatmap, values));
+        self.model.send(SQLMessage::Heatmap((heatmap, values)));
     }
 
     /// Tags a numeric column with a physical unit so its value is rendered via
@@ -471,8 +568,7 @@ impl SQLQueryView {
     /// overrides the previous unit (used when the column's meaning changes, e.g.
     /// the metric switch in the Query patterns view).
     pub fn set_value_unit(&mut self, column: &'static str, unit: Unit) {
-        self.value_units.retain(|(c, _)| *c != column);
-        self.value_units.push((column, unit));
+        self.model.send(SQLMessage::Unit(column, unit));
     }
 
     /// Populates a displayed column from another (typically hidden) source
@@ -481,10 +577,11 @@ impl SQLQueryView {
     /// to flip the Query patterns "total" column between per-metric columns
     /// without re-querying.
     pub fn set_value_source(&mut self, dst: &'static str, src: &'static str) {
-        self.value_sources.retain(|(d, _)| *d != dst);
-        self.value_sources.push((dst, src));
+        self.model.send(SQLMessage::Source(dst, src));
     }
+}
 
+impl SQLQueryModel {
     fn apply_value_sources(&mut self) {
         for &(dst, src) in &self.value_sources {
             let (Some(dst_idx), Some(src_idx)) = (
@@ -493,7 +590,7 @@ impl SQLQueryView {
             ) else {
                 continue;
             };
-            for row in &mut self.all_items {
+            for row in Arc::make_mut(&mut self.all_items) {
                 row.0[dst_idx] = row.0[src_idx].clone();
             }
         }
@@ -504,13 +601,14 @@ impl SQLQueryView {
             let Some(idx) = self.columns.iter().position(|c| *c == column) else {
                 continue;
             };
-            for row in &mut self.all_items {
+            for row in Arc::make_mut(&mut self.all_items) {
                 let v = field_to_f64(&row.0[idx]);
                 row.0[idx] = Field::Quantity(v, unit);
             }
         }
     }
-
+}
+impl SQLQueryView {
     /// Overrides the displayed header of a column (column names come from the
     /// SQL aliases, which cannot contain spaces).
     pub fn set_column_title(&mut self, column: &'static str, title: &str) {
@@ -526,14 +624,15 @@ impl SQLQueryView {
             self.table.set_column_width(idx as u8, width);
         }
     }
-
+}
+impl SQLQueryModel {
     fn compute_colors(&mut self) {
         // Clear stale colors before potentially short-circuiting, otherwise toggling
         // no_color back on at runtime would leave the previously-coloured rows.
-        for row in &mut self.all_items {
+        for row in Arc::make_mut(&mut self.all_items) {
             row.2 = None;
         }
-        if self.context.lock().unwrap().options.view.no_color {
+        if self.no_color {
             return;
         }
         let Some((column, ref palette)) = self.color_scale else {
@@ -559,7 +658,7 @@ impl SQLQueryView {
         let max = *values.iter().max_by(|a, b| a.total_cmp(b)).unwrap();
 
         let range = (max / min).ln();
-        for (row, value) in self.all_items.iter_mut().zip(values) {
+        for (row, value) in Arc::make_mut(&mut self.all_items).iter_mut().zip(values) {
             let band = if range > 0. {
                 ((value / min).ln() / range * palette.len() as f64) as usize
             } else {
@@ -591,7 +690,7 @@ impl SQLQueryView {
                 .map(|row| field_to_f64(&row.0[src_idx]))
                 .fold(0.0_f64, f64::max);
 
-            for row in &mut self.all_items {
+            for row in Arc::make_mut(&mut self.all_items) {
                 let value = field_to_f64(&row.0[src_idx]);
                 row.0[bar_idx] = Field::String(render_bar(value, max, BAR_WIDTH));
             }
@@ -602,7 +701,7 @@ impl SQLQueryView {
         // Clear stale styled cells before potentially short-circuiting, otherwise
         // toggling no_color back on at runtime would leave the previously-coloured
         // cells (see compute_colors()).
-        for row in &mut self.all_items {
+        for row in Arc::make_mut(&mut self.all_items) {
             row.3 = None;
         }
         let Some((hm_name, val_name)) = self.heatmap_column else {
@@ -614,7 +713,7 @@ impl SQLQueryView {
         let Some(val_idx) = self.columns.iter().position(|c| *c == val_name) else {
             return;
         };
-        let no_color = self.context.lock().unwrap().options.view.no_color;
+        let no_color = self.no_color;
 
         let values: Vec<Vec<f64>> = self
             .all_items
@@ -629,7 +728,7 @@ impl SQLQueryView {
             .collect();
         let max = values.iter().flatten().fold(0.0_f64, |acc, &v| acc.max(v));
 
-        for (row, values) in self.all_items.iter_mut().zip(values) {
+        for (row, values) in Arc::make_mut(&mut self.all_items).iter_mut().zip(values) {
             let mut text = String::new();
             let mut styled = StyledString::new();
             for v in values {
@@ -654,7 +753,8 @@ impl SQLQueryView {
             }
         }
     }
-
+}
+impl SQLQueryView {
     pub fn set_on_submit<F>(&mut self, cb: F)
     where
         F: Fn(&mut App, Vec<&'static str>, Row) + Send + Sync + 'static,
@@ -679,16 +779,6 @@ impl SQLQueryView {
         let query = Arc::new(Mutex::new(query));
         let event_owner = context.lock().unwrap().worker.event_owner();
         let update_callback_context = context.clone();
-        let update_callback_view_name = view_name.clone();
-        let update_callback_query = query.clone();
-        let update_callback = move |force: bool| {
-            let query = update_callback_query.lock().unwrap().clone();
-            update_callback_context.lock().unwrap().worker.send_owned(
-                &event_owner,
-                force,
-                WorkerEvent::SQLQuery(update_callback_view_name.clone(), query),
-            );
-        };
 
         let columns = parse_columns(&columns);
 
@@ -801,28 +891,55 @@ impl SQLQueryView {
         let bg_runner_cv = context.lock().unwrap().background_runner_cv.clone();
         let bg_runner_generation = context.lock().unwrap().background_runner_generation.clone();
         let mut bg_runner = BackgroundRunner::new(delay, bg_runner_cv, bg_runner_generation);
-        bg_runner.start(update_callback);
 
         let filter_seed = context
             .lock()
             .unwrap()
             .view_filter_seed(&view_name)
             .unwrap_or_default();
-        let filter = Arc::new(Mutex::new(filter_seed));
-
-        let view = SQLQueryView {
-            context: context.clone(),
-            table,
-            columns,
+        let filter = Arc::new(Mutex::new(filter_seed.clone()));
+        let ctx = context.lock().unwrap();
+        let model = ctx.ui_sink.model(SQLQueryModel {
+            table: table.table_model(),
+            columns: columns.clone(),
             columns_to_compare,
-            on_submit: None,
-            all_items: Vec::new(),
-            filter: filter.clone(),
+            all_items: Arc::default(),
+            map_keys: Arc::default(),
+            filter: filter_seed,
+            dirty: false,
+            select: None,
+            no_color: ctx.options.view.no_color,
             bar_columns: Vec::new(),
             color_scale: None,
             heatmap_column: None,
             value_units: Vec::new(),
             value_sources: Vec::new(),
+        });
+        drop(ctx);
+        let sort = model.sender();
+        table.bind_sort(move |col, order| {
+            sort.send(SQLMessage::Sort(col, order));
+        });
+        let data = model.sender();
+        let target = crate::interpreter::BlockTarget::new(view_name.clone(), move |block| {
+            data.send(SQLMessage::Data(block));
+        });
+        let update_callback_query = query.clone();
+        bg_runner.start(move |force: bool| {
+            let query = update_callback_query.lock().unwrap().clone();
+            update_callback_context.lock().unwrap().worker.send_owned(
+                &event_owner,
+                force,
+                WorkerEvent::SQLQuery(target.clone(), query),
+            );
+        });
+        let view = SQLQueryView {
+            model,
+            table,
+            columns,
+            on_submit: None,
+            filter,
+            map_keys: Arc::default(),
             query,
             pending_selection: None,
             bg_runner,
@@ -864,6 +981,22 @@ impl SQLQueryView {
 }
 
 impl Component for SQLQueryView {
+    fn sync(&mut self) -> bool {
+        let Some(snapshot) = self.model.take_changed() else {
+            return false;
+        };
+        self.map_keys = snapshot.map_keys;
+        self.table.set_snapshot(snapshot.table);
+        if let Some((request, row)) = snapshot.selection
+            && self.pending_selection.as_ref() == Some(&request)
+        {
+            self.table.set_selected_row(row);
+            self.pending_selection = None;
+            self.model.send(SQLMessage::Select(None));
+        }
+        true
+    }
+
     fn draw(&mut self, canvas: &mut Canvas<'_>, area: Rect, focused: bool) {
         self.table.draw(canvas, area, focused);
     }

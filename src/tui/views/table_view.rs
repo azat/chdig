@@ -58,6 +58,81 @@ where
     }
 }
 
+/// A selection follows this key across refreshes even if the user moved it
+/// while a sort was running. Only model-backed tables require a stable key.
+pub(crate) trait TableRow {
+    type Key: Eq + Hash;
+    fn key(&self) -> Self::Key;
+}
+
+/// Model-side description of the columns that need content measurements.
+/// Row storage is shared across filter/sort changes; only indices are sorted.
+pub(crate) struct TableModel<H> {
+    pub order: Option<(H, Ordering)>,
+    measured: Vec<H>,
+}
+
+pub(crate) struct TableSnapshot<T: TableRow, H> {
+    items: Arc<Vec<T>>,
+    visible: Vec<usize>,
+    positions: HashMap<T::Key, usize>,
+    widths: HashMap<H, usize>,
+}
+
+impl<T: TableRow, H> TableSnapshot<T, H> {
+    pub fn position(&self, predicate: impl Fn(&T) -> bool) -> Option<usize> {
+        self.visible.iter().position(|&i| predicate(&self.items[i]))
+    }
+}
+
+impl<H: Eq + Hash + Copy + 'static> TableModel<H> {
+    pub fn snapshot<T: TableRow + TableViewItem<H>>(
+        &self,
+        items: Arc<Vec<T>>,
+        filter: impl Fn(&T) -> bool,
+        ctx: &crate::model::ModelContext<'_>,
+    ) -> anyhow::Result<TableSnapshot<T, H>> {
+        let mut visible = Vec::with_capacity(items.len());
+        for (i, row) in items.iter().enumerate() {
+            if i % 1024 == 0 {
+                ctx.check()?;
+            }
+            if filter(row) {
+                visible.push(i);
+            }
+        }
+        if let Some((column, order)) = self.order {
+            visible.sort_by(|&a, &b| {
+                if order == Ordering::Less {
+                    items[a].cmp(&items[b], column)
+                } else {
+                    items[b].cmp(&items[a], column)
+                }
+            });
+        }
+        let mut positions = HashMap::with_capacity(visible.len());
+        let mut widths = HashMap::<H, usize>::new();
+        for (pos, &index) in visible.iter().enumerate() {
+            if pos % 1024 == 0 {
+                ctx.check()?;
+            }
+            positions.entry(items[index].key()).or_insert(pos);
+            if pos < 100 {
+                for &col in &self.measured {
+                    let width = widths.entry(col).or_default();
+                    *width = (*width).max(items[index].to_column(col).len());
+                }
+            }
+        }
+        Ok(TableSnapshot {
+            items,
+            visible,
+            positions,
+            widths,
+        })
+    }
+}
+
 /// Callback used when a column is sorted.
 ///
 /// It takes the column and the ordering as input.
@@ -88,8 +163,9 @@ pub struct TableView<T, H> {
     column_indicies: HashMap<H, usize>,
 
     focus: Option<usize>,
-    items: Vec<T>,
+    items: Arc<Vec<T>>,
     rows_to_items: Vec<usize>,
+    request_sort: Option<Box<dyn Fn(H, Ordering) + Send>>,
 
     on_sort: Option<OnSortCallback<H>>,
     on_submit: Option<IndexCallback>,
@@ -183,8 +259,9 @@ where
             column_indicies: HashMap::new(),
 
             focus: None,
-            items: Vec::new(),
+            items: Arc::default(),
             rows_to_items: Vec::new(),
+            request_sort: None,
 
             on_sort: None,
             on_submit: None,
@@ -315,6 +392,59 @@ where
                 }
             }
         }
+    }
+
+    /// Hand sorting to the owner of the data. Small local tables continue
+    /// using the synchronous set_items API.
+    pub(crate) fn bind_sort(&mut self, sort: impl Fn(H, Ordering) + Send + 'static) {
+        self.request_sort = Some(Box::new(sort));
+    }
+
+    pub(crate) fn table_model(&self) -> TableModel<H> {
+        TableModel {
+            order: self.order(),
+            measured: self
+                .columns
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.requested_width,
+                        Some(TableColumnWidth::Min(_) | TableColumnWidth::MinMax(_, _))
+                    )
+                })
+                .map(|c| c.column)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn all_rows(&self) -> &[T] {
+        &self.items
+    }
+
+    pub(crate) fn set_snapshot(&mut self, snapshot: TableSnapshot<T, H>)
+    where
+        T: TableRow + Send + Sync + 'static,
+        T::Key: Send + 'static,
+    {
+        let focus = self
+            .item()
+            .and_then(|i| snapshot.positions.get(&self.items[i].key()).copied());
+        let old = std::mem::replace(&mut self.items, snapshot.items);
+        self.rows_to_items = snapshot.visible;
+        self.content_widths.clear();
+        for (i, c) in self.columns.iter().enumerate() {
+            if let Some(&width) = snapshot.widths.get(&c.column) {
+                self.content_widths.insert(i, width.max(c.title.len() + 2));
+            }
+        }
+        if let Some(row) = focus {
+            self.set_selected_row(row);
+        } else if let Some(row) = self.focus {
+            self.set_selected_row(row.min(self.len().saturating_sub(1)));
+        }
+        // The last reference to the old data and thousands of keys can be
+        // expensive to destroy even though installing a snapshot is cheap.
+        crate::model::background(move || drop((old, snapshot.positions)));
     }
 
     /// Sorts the table using the specified table `column` and the passed
@@ -472,24 +602,24 @@ where
 
     /// Removes all items from this view.
     pub fn clear(&mut self) {
-        self.items.clear();
+        self.items = Arc::default();
         self.rows_to_items.clear();
         self.focus = None;
     }
 
     /// Returns the number of items in this table.
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.rows_to_items.len()
     }
 
     /// Returns `true` if this table has no items.
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.rows_to_items.is_empty()
     }
 
     /// Returns the index of the currently selected table row.
     pub fn row(&self) -> Option<usize> {
-        if self.items.is_empty() {
+        if self.rows_to_items.is_empty() {
             None
         } else {
             self.focus
@@ -519,7 +649,7 @@ where
     }
 
     fn set_items_and_focus(&mut self, items: Vec<T>, new_location: Option<usize>) {
-        self.items = items;
+        self.items = Arc::new(items);
         self.rows_to_items = Vec::with_capacity(self.items.len());
 
         for i in 0..self.items.len() {
@@ -549,7 +679,7 @@ where
     /// This is called when items are updated to cache the widths for layout.
     fn calculate_content_widths(&mut self) {
         const SAMPLE_SIZE: usize = 100;
-        let sample_count = cmp::min(SAMPLE_SIZE, self.items.len());
+        let sample_count = cmp::min(SAMPLE_SIZE, self.len());
 
         self.content_widths.clear();
         for (col_idx, column) in self.columns.iter().enumerate() {
@@ -615,7 +745,7 @@ where
     /// Returns a mutable reference to the item at the specified index within
     /// the underlying storage vector.
     pub fn borrow_item_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.items.get_mut(index)
+        Arc::make_mut(&mut self.items).get_mut(index)
     }
 
     /// Returns a immmutable reference to the items contained within the table.
@@ -627,7 +757,7 @@ where
     ///
     /// Can be used to modify the items in place.
     pub fn borrow_items_mut(&mut self) -> &mut [T] {
-        &mut self.items
+        Arc::make_mut(&mut self.items).as_mut_slice()
     }
 
     /// Returns the index of the currently selected item within the underlying
@@ -685,7 +815,7 @@ where
     ///
     /// If `index > self.len()`.
     pub fn insert_item_at(&mut self, index: usize, item: T) {
-        self.items.push(item);
+        Arc::make_mut(&mut self.items).push(item);
 
         // Here we know self.items.len() > 0
         self.rows_to_items.insert(index, self.items.len() - 1);
@@ -717,7 +847,7 @@ where
             }
 
             // Remove actual item from the underlying storage
-            Some(self.items.remove(item_index))
+            Some(Arc::make_mut(&mut self.items).remove(item_index))
         } else {
             None
         }
@@ -727,7 +857,7 @@ where
     pub fn take_items(&mut self) -> Vec<T> {
         self.set_selected_row(0);
         self.rows_to_items.clear();
-        self.items.drain(0..).collect()
+        Arc::unwrap_or_clone(std::mem::take(&mut self.items))
     }
 }
 
@@ -741,6 +871,10 @@ where
     }
 
     fn sort_items(&mut self, column: H, order: Ordering) {
+        if let Some(request) = &self.request_sort {
+            request(column, order);
+            return;
+        }
         if !self.is_empty() {
             let old_item = self.item();
 
@@ -775,7 +909,7 @@ where
     }
 
     fn focus_down(&mut self, n: usize) {
-        let items = self.items.len().saturating_sub(1);
+        let items = self.len().saturating_sub(1);
         self.focus = Some(self.focus.map_or(0, |x| cmp::min(x + n, items)));
     }
 
@@ -1231,7 +1365,7 @@ where
             }
             Event::Key(Key::End) => {
                 self.column_cancel();
-                self.focus = Some(self.items.len().saturating_sub(1));
+                self.focus = Some(self.len().saturating_sub(1));
             }
             Event::Key(Key::Enter) => {
                 if self.column_select {
@@ -1323,7 +1457,7 @@ where
                     .add_modifier(Modifier::BOLD),
             );
             styled.append_styled(
-                format!(" ({})", self.items.len()),
+                format!(" ({})", self.len()),
                 Style::default().fg(title_color),
             );
             styled.append_plain(" \u{2500}\u{2500}\u{2500}");
