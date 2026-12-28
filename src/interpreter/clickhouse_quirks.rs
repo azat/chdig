@@ -36,17 +36,17 @@ const QUIRKS: [(&str, ClickHouseAvailableQuirks); 13] = [
     ),
     (">=25.1", ClickHouseAvailableQuirks::TraceLogHasSymbols),
     (">=25.11", ClickHouseAvailableQuirks::SystemReplicasUUID),
-    // peak_threads_usage is available in system.query_log since 23.8
+    // peak_threads_usage is available in system.query_log since 23.9
     (
-        ">=23.8",
+        ">=23.9",
         ClickHouseAvailableQuirks::QueryLogPeakThreadsUsage,
     ),
-    // peak_threads_usage is available in system.processes since 25.11
+    // peak_threads_usage is available in system.processes since 25.12
     (
-        ">=25.11",
+        ">=25.12",
         ClickHouseAvailableQuirks::ProcessesPeakThreadsUsage,
     ),
-    // peak_threads_usage is available in system.processes since 25.11
+    // system.background_schedule_pool is available since 25.12
     (
         ">=25.12",
         ClickHouseAvailableQuirks::SystemBackgroundSchedulePool,
@@ -68,10 +68,9 @@ const QUIRKS: [(&str, ClickHouseAvailableQuirks); 13] = [
     // breakdown in the key_values Map since 26.8
     // https://github.com/ClickHouse/ClickHouse/pull/115333
     //
-    // NOTE: ">=26.8.0" instead of ">=26.8": version() returns a bare "26.8.x.y" (parsed as the
-    // pre-release "26.8.x-y"), which version_matches() rejects for a comparator with the same
-    // major.minor and omitted patch; an explicit .0 patch (real releases start from .1) avoids
-    // that while still excluding 26.7.
+    // NOTE: ">=26.8.0" instead of ">=26.8" to include 26.8 testing builds: version_matches()
+    // rejects a pre-release for a comparator with the same major.minor and omitted patch; an
+    // explicit .0 patch (real releases start from .1) avoids that while still excluding 26.7.
     (
         ">=26.8.0",
         ClickHouseAvailableQuirks::AsynchronousMetricsKeyValues,
@@ -129,26 +128,20 @@ impl ClickHouseQuirks {
     pub fn new(version_string: String) -> Self {
         // Version::parse() supports only x.y.z and nothing more, but we don't need anything more,
         // only .minor may include new features.
-        let components = version_string
-            .strip_prefix('v')
-            .unwrap_or(&version_string)
-            .split('.')
-            .collect::<Vec<&str>>();
+        let version_without_v = version_string.strip_prefix('v').unwrap_or(&version_string);
+        let (numbers, suffix) = version_without_v
+            .split_once('-')
+            .unwrap_or((version_without_v, ""));
+        let components = numbers.split('.').collect::<Vec<&str>>();
         let mut ver_maj_min_patch_pre = components[0..3].join(".");
-        let version_pre = components.last().unwrap_or(&"-testing");
-        if !version_pre.ends_with("-stable") {
+        // No suffix is version() (when VERSION_DESCRIBE is not readable) or a vendor build
+        // (i.e. "25.8.33.10004.altinitystable")
+        if !matches!(suffix, "" | "stable" | "lts") {
             log::warn!(
                 "Non-stable version detected ({}), treating as older/development version",
                 version_string
             );
-            ver_maj_min_patch_pre.push_str(&format!(
-                "-{}",
-                version_pre
-                    .split('-')
-                    .collect::<Vec<&str>>()
-                    .last()
-                    .unwrap_or(&"alpha")
-            ));
+            ver_maj_min_patch_pre.push_str(&format!("-{}", suffix));
         }
         log::debug!("Version (maj.min.patch.pre): {}", ver_maj_min_patch_pre);
 
@@ -190,7 +183,7 @@ mod tests {
         let quirks = ClickHouseQuirks::new("25.11.1.1-stable".to_string());
         assert_eq!(quirks.get_version(), "25.11.1.1-stable");
         assert!(quirks.has(ClickHouseAvailableQuirks::SystemReplicasUUID));
-        assert!(quirks.has(ClickHouseAvailableQuirks::ProcessesPeakThreadsUsage));
+        assert!(!quirks.has(ClickHouseAvailableQuirks::ProcessesPeakThreadsUsage));
         assert!(quirks.has(ClickHouseAvailableQuirks::TraceLogHasSymbols));
         assert!(quirks.has(ClickHouseAvailableQuirks::ProcessesQueryKind));
 
@@ -211,7 +204,7 @@ mod tests {
         let quirks = ClickHouseQuirks::new("25.12.1.1-testing".to_string());
         assert_eq!(quirks.get_version(), "25.12.1.1-testing");
         assert!(quirks.has(ClickHouseAvailableQuirks::SystemReplicasUUID));
-        assert!(quirks.has(ClickHouseAvailableQuirks::ProcessesPeakThreadsUsage));
+        assert!(!quirks.has(ClickHouseAvailableQuirks::ProcessesPeakThreadsUsage));
     }
 
     #[test]
@@ -222,6 +215,57 @@ mod tests {
 
         let quirks = ClickHouseQuirks::new("26.7.3.10".to_string());
         assert!(!quirks.has(ClickHouseAvailableQuirks::AsynchronousMetricsKeyValues));
+    }
+
+    #[test]
+    fn test_release_suffixes() {
+        use ClickHouseAvailableQuirks::*;
+
+        // (version, quirk that depends on this major.minor, is it applied)
+        let set = [
+            // The version that introduces a feature has it
+            ("v23.9.1.1-stable", QueryLogPeakThreadsUsage, true),
+            ("v26.3.87.1-lts", AdditionalTableFiltersInSubquery, true),
+            ("v26.8.80.1-lts", AsynchronousMetricsKeyValues, true),
+            ("v25.12.13.1-stable", SystemBackgroundSchedulePool, true),
+            ("v25.12.13.1-stable", ProcessesPeakThreadsUsage, true),
+            // SELECT version()
+            ("26.3.87.1", AdditionalTableFiltersInSubquery, true),
+            ("25.11.10.1", SystemReplicasUUID, true),
+            // Vendor builds
+            (
+                "v26.3.77.20001.altinityantalya",
+                AdditionalTableFiltersInSubquery,
+                true,
+            ),
+            // --server-version with only three components
+            ("25.11.1-stable", SystemReplicasUUID, true),
+            // The version before it does not
+            ("v23.8.17.1-lts", QueryLogPeakThreadsUsage, false),
+            ("v25.11.10.1-stable", ProcessesPeakThreadsUsage, false),
+            ("v25.8.34.1-lts", SystemReplicasUUID, false),
+            (
+                "v25.8.33.10004.altinitystable",
+                AdditionalTableFiltersInSubquery,
+                false,
+            ),
+            // Development builds may lack the feature
+            ("v26.3.1.1-testing", AdditionalTableFiltersInSubquery, false),
+            ("v26.8.1.1-testing", AsynchronousMetricsKeyValues, true),
+            // The version that fixes a bug no longer needs the workaround
+            ("v23.1.1.1-stable", ProcessesElapsed, true),
+            ("23.2.1.1", ProcessesElapsed, false),
+        ];
+
+        for (version, quirk, applied) in set {
+            assert_eq!(
+                ClickHouseQuirks::new(version.to_string()).has(quirk),
+                applied,
+                "{:?} for {}",
+                quirk,
+                version
+            );
+        }
     }
 
     #[test]
